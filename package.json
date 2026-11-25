@@ -1,0 +1,14 @@
+{
+  "name": "mindmagic",
+  "version": "1.0.0",
+  "description": "A mind mapping tool with a kanban mode. Cards live in both views at once.",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}
