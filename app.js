@@ -11,12 +11,39 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const deepClone = (o) => JSON.parse(JSON.stringify(o));
 
+/* ───────────────────────── date & file helpers ───────────────────────── */
+const todayStr = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+const isOverdue = (n) => !!n.due && n.due < todayStr();
+function dueInDays(n) {
+  if (!n.due) return null;
+  const d = new Date(n.due + 'T00:00:00');
+  const t = new Date();
+  t.setHours(0, 0, 0, 0);
+  return Math.round((d - t) / 86400000);
+}
+function fileBase() {
+  return map().name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'mindmap';
+}
+function downloadBlob(filename, blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 800);
+}
+function downloadText(filename, text, mime) {
+  downloadBlob(filename, new Blob([text], { type: mime || 'text/plain;charset=utf-8' }));
+}
+
 const LS_KEY = 'mindmagic.v1';
 const PALETTE = ['#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#ec4899', '#94a3b8'];
 const COL_COLORS = ['#64748b', '#3b82f6', '#8b5cf6', '#f59e0b', '#10b981', '#ec4899'];
 
 let state = load() || seed();
-const ui = { view: null, search: '', selected: null, animate: false };
+const ui = { view: null, search: '', selected: null, animate: false, filter: '' };
 let saveTimer = null;
 let dragHeight = 54;
 
@@ -29,10 +56,52 @@ function load() {
     return s;
   } catch { return null; }
 }
-function save() {
+
+/* ───────────────────────── undo / redo ─────────────────────────
+   histAnchor holds the state as of the last save. When a changed
+   state is saved, the anchor (the pre-change state) becomes an
+   undo point — so one undo step per burst of changes.            */
+let undoStack = [];
+let redoStack = [];
+let histAnchor = null;
+
+function save(noHist) {
+  const now = JSON.stringify(state);
+  if (!noHist) {
+    if (histAnchor === null) histAnchor = now;
+    else if (histAnchor !== now) {
+      undoStack.push(histAnchor);
+      if (undoStack.length > 80) undoStack.shift();
+      redoStack = [];
+    }
+    histAnchor = now;
+  }
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { console.warn('save failed', e); }
+  scheduleFileWrite();
 }
-function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(save, 250); }
+function saveSoon(noHist) { clearTimeout(saveTimer); saveTimer = setTimeout(() => save(noHist), 250); }
+
+function undo() {
+  if (!undoStack.length) return toast('↩ Nothing to undo');
+  redoStack.push(JSON.stringify(state));
+  state = JSON.parse(undoStack.pop());
+  histAnchor = JSON.stringify(state);
+  restoreFromHistory();
+}
+function redo() {
+  if (!redoStack.length) return toast('↪ Nothing to redo');
+  undoStack.push(JSON.stringify(state));
+  state = JSON.parse(redoStack.pop());
+  histAnchor = JSON.stringify(state);
+  restoreFromHistory();
+}
+function restoreFromHistory() {
+  if (!state.maps.find((m) => m.id === state.activeMap)) state.activeMap = state.maps[0].id;
+  ui.selected = null;
+  save(true);
+  applyTheme();
+  render();
+}
 
 /* ───────────────────────── seed data ───────────────────────── */
 function seed() {
@@ -139,6 +208,22 @@ function matchesAny(n) {
   if (!ui.search) return false;
   return matchesSearch(n) || descendants(n.id).some(matchesSearch);
 }
+function filterMatch(n) {
+  switch (ui.filter) {
+    case 'overdue': return isOverdue(n);
+    case 'high': return n.priority === 'high';
+    case 'today': return n.due === todayStr();
+    case 'week': { const d = dueInDays(n); return d !== null && d >= 0 && d <= 7; }
+    case 'notes': return !!String(n.notes || '').trim();
+    case 'unplaced': return !n.mind || !n.kanban || !map().columns.some((c) => c.id === n.kanban.col);
+    default: return true;
+  }
+}
+function dimClass(n) {
+  if (ui.filter && !filterMatch(n)) return 'search-dim';
+  if (ui.search) return matchesAny(n) ? 'search-match' : 'search-dim';
+  return null;
+}
 
 /* ───────────────────────── dom refs ───────────────────────── */
 const els = {
@@ -192,7 +277,7 @@ function renderSidebar() {
       <button class="map-item-delete" title="Delete map">×</button>`;
     item.addEventListener('click', (e) => {
       if (e.target.closest('.map-item-delete')) return;
-      state.activeMap = mp.id; ui.selected = null; save(); render();
+      state.activeMap = mp.id; ui.selected = null; save(true); render();
     });
     item.querySelector('.map-item-name').addEventListener('dblclick', (e) => {
       e.stopPropagation();
@@ -261,9 +346,8 @@ function buildNodeEl(n) {
   el.style.top = n.mind.y + 'px';
   el.style.setProperty('--nc', n.color);
   if (ui.animate) el.classList.add('animating');
-  if (ui.search) {
-    if (matchesAny(n)) el.classList.add('search-match'); else el.classList.add('search-dim');
-  }
+  const dim = dimClass(n);
+  if (dim) el.classList.add(dim);
   const kidCount = childrenOf(n.id).length;
   const metaChips = [];
   if (n.priority) metaChips.push(`<span class="chip prio-${n.priority}">${n.priority === 'high' ? '🔴' : n.priority === 'medium' ? '🟡' : '🟢'} ${n.priority}</span>`);
@@ -280,6 +364,7 @@ function buildNodeEl(n) {
       <div class="mm-node-meta">${metaChips.join('')}</div>
     </div>
     <div class="mm-node-actions">
+      <button class="node-fab link-fab" data-act="link" title="Drag onto another node to link / unlink">🔗</button>
       <button class="node-fab" data-act="add-child" title="Add child node">＋</button>
       <button class="node-fab" data-act="edit" title="Edit (or double-click)">✎</button>
     </div>
@@ -304,6 +389,21 @@ function renderLines() {
     const dx = Math.max(50, (x2 - x1) / 2);
     parts.push(`<path d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"
       fill="none" stroke="${n.color}" stroke-opacity="0.45" stroke-width="2.2" stroke-linecap="round"/>`);
+  }
+  // cross-links (dashed)
+  const seenPairs = new Set();
+  for (const n of visibleNodes()) {
+    if (!n.mind || !(n.links || []).length) continue;
+    for (const lid of n.links) {
+      const t = node(lid);
+      if (!t || !t.mind || !isVisible(t)) continue;
+      const key = [n.id, lid].sort().join('|');
+      if (seenPairs.has(key)) continue;
+      seenPairs.add(key);
+      const [x1, y1] = edgeAnchor(nodeBox(n), nodeBox(t));
+      const [x2, y2] = edgeAnchor(nodeBox(t), nodeBox(n));
+      parts.push(`<path d="M ${x1} ${y1} L ${x2} ${y2}" fill="none" stroke="#06b6d4" stroke-opacity="0.75" stroke-width="2" stroke-dasharray="7 5" stroke-linecap="round"/>`);
+    }
   }
   els.mindSvg.innerHTML = parts.join('');
 }
@@ -384,10 +484,18 @@ function wireNodeEl(el, n) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const act = btn.dataset.act;
+      if (act === 'link') return; // handled by pointer-drag
       if (act === 'add-child') addChild(n.id);
       if (act === 'edit') openNodeModal(n.id);
       if (act === 'collapse') { n.collapsed = !n.collapsed; save(); render(); }
     });
+  });
+  const linkFab = el.querySelector('[data-act="link"]');
+  if (linkFab) linkFab.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    startLinkDrag(n.id, linkFab, e);
   });
 }
 
@@ -404,7 +512,7 @@ els.mindCanvas.addEventListener('pointerdown', (e) => {
   const up = () => {
     els.mindCanvas.classList.remove('panning');
     els.mindCanvas.removeEventListener('pointermove', move);
-    saveSoon();
+    saveSoon(true);
   };
   els.mindCanvas.addEventListener('pointermove', move);
   els.mindCanvas.addEventListener('pointerup', up, { once: true });
@@ -420,11 +528,17 @@ els.mindCanvas.addEventListener('wheel', (e) => {
   c.x = px - (px - c.x) * (ns / c.s);
   c.y = py - (py - c.y) * (ns / c.s);
   c.s = ns;
-  applyCamera(); saveSoon();
+  applyCamera(); saveSoon(true);
 }, { passive: false });
 
-// drop unplaced nodes onto canvas
-els.mindCanvas.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; });
+// drop unplaced nodes onto canvas — or straight onto a node to make them its child
+els.mindCanvas.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  const t = e.target.closest?.('.mm-node');
+  if (t) t.classList.add('drop-target');
+});
 els.mindCanvas.addEventListener('drop', (e) => {
   e.preventDefault();
   let data;
@@ -432,14 +546,119 @@ els.mindCanvas.addEventListener('drop', (e) => {
   if (data.kind !== 'mm') return;
   const n = node(data.id);
   if (!n) return;
-  const c = map().camera;
-  const rect = els.mindCanvas.getBoundingClientRect();
-  n.mind = {
-    x: Math.round((e.clientX - rect.left - c.x) / c.s - 100),
-    y: Math.round((e.clientY - rect.top - c.y) / c.s - 30),
-  };
+  document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  const w = toWorld(e.clientX, e.clientY);
+  const wx = Math.round(w.x - 100), wy = Math.round(w.y - 30);
+  const targetEl = e.target.closest?.('.mm-node');
+  if (targetEl && targetEl.dataset.id !== n.id) {
+    const p = node(targetEl.dataset.id);
+    if (p) {
+      n.parentId = p.id;
+      n.mind = { x: wx, y: wy };
+      p.collapsed = false;
+      save(); render();
+      toast(`🌿 Connected “${n.title}” under “${p.title}”`);
+      return;
+    }
+  }
+  n.mind = { x: wx, y: wy };
   save(); render(); toast('📍 Placed on canvas');
 });
+
+// right-click on empty canvas → context menu
+els.mindCanvas.addEventListener('contextmenu', (e) => {
+  if (e.target.closest('.mm-node')) return; // node menu is handled by the node
+  e.preventDefault();
+  const world = toWorld(e.clientX, e.clientY);
+  showCtx(e.clientX, e.clientY, [
+    { label: '＋ New node here', fn: () => newMindNodeAt(world) },
+    { label: clipNode ? `📌 Paste “${clipNode.title}” here` : '📌 Paste here', fn: () => pasteNode(world) },
+    { label: '＋ Add multiple nodes…', fn: openBulkModal },
+    { sep: true },
+    { label: '▾ Collapse all', fn: () => collapseAll(true) },
+    { label: '▸ Expand all', fn: () => collapseAll(false) },
+    { sep: true },
+    { label: '✨ Auto-arrange', fn: autoLayout },
+    { label: '⛶ Fit to screen', fn: fitView },
+  ]);
+});
+
+/* ───────────────────────── quick connect (cross-links) ───────────────────────── */
+function toWorld(cx, cy) {
+  const rect = els.mindCanvas.getBoundingClientRect();
+  const c = map().camera;
+  return { x: (cx - rect.left - c.x) / c.s, y: (cy - rect.top - c.y) / c.s };
+}
+function nodeBox(n) {
+  const el = nodeEls[n.id];
+  return { x: n.mind.x, y: n.mind.y, w: el ? el.offsetWidth : 200, h: el ? el.offsetHeight : 70 };
+}
+function edgeAnchor(a, toward) { // point on box a's edge facing the center of `toward`
+  const cx = a.x + a.w / 2, cy = a.y + a.h / 2;
+  const tx = toward.x + toward.w / 2, ty = toward.y + toward.h / 2;
+  const dx = tx - cx, dy = ty - cy;
+  if (!dx && !dy) return [cx, cy];
+  const s = Math.min((a.w / 2 + 6) / Math.abs(dx || 1e-6), (a.h / 2 + 6) / Math.abs(dy || 1e-6));
+  return [cx + dx * s, cy + dy * s];
+}
+const isLinked = (a, b) => !!(node(a)?.links || []).includes(b);
+
+function toggleLink(aId, bId) {
+  const a = node(aId), b = node(bId);
+  if (!a || !b || aId === bId) return;
+  a.links = a.links || [];
+  b.links = b.links || [];
+  const i = a.links.indexOf(bId);
+  if (i >= 0) {
+    a.links.splice(i, 1);
+    b.links = b.links.filter((x) => x !== aId);
+    toast('🔗 Unlinked');
+  } else {
+    a.links.push(bId);
+    b.links.push(aId);
+    toast(`🔗 Linked “${a.title}” ⇄ “${b.title}”`);
+  }
+  save(); render();
+}
+
+let linkDrag = null; // {fromId, path}
+function startLinkDrag(fromId, btn, e) {
+  const from = node(fromId);
+  if (!from || !from.mind) return;
+  linkDrag = { fromId };
+  els.mindCanvas.classList.add('linking');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('class', 'link-temp');
+  els.mindSvg.appendChild(path);
+  linkDrag.path = path;
+  btn.setPointerCapture(e.pointerId);
+
+  const move = (ev) => {
+    const w = toWorld(ev.clientX, ev.clientY);
+    const a = nodeBox(from);
+    const [x1, y1] = edgeAnchor(a, { x: w.x - 2, y: w.y - 2, w: 4, h: 4 });
+    path.setAttribute('d', `M ${x1} ${y1} L ${w.x} ${w.y}`);
+    document.querySelectorAll('.mm-node.link-target').forEach((x) => x.classList.remove('link-target'));
+    const tEl = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.mm-node');
+    if (tEl && tEl.dataset.id !== fromId) tEl.classList.add('link-target');
+  };
+  const onKey = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); finish(null, true); } };
+  const finish = (ev, cancelled) => {
+    btn.removeEventListener('pointermove', move);
+    document.removeEventListener('keydown', onKey, true);
+    path.remove();
+    els.mindCanvas.classList.remove('linking');
+    document.querySelectorAll('.mm-node.link-target').forEach((x) => x.classList.remove('link-target'));
+    linkDrag = null;
+    if (cancelled || !ev) return;
+    const tEl = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.mm-node');
+    if (tEl && tEl.dataset.id !== fromId) toggleLink(fromId, tEl.dataset.id);
+  };
+  btn.addEventListener('pointermove', move);
+  btn.addEventListener('pointerup', (ev) => finish(ev, false), { once: true });
+  btn.addEventListener('pointercancel', () => finish(null, true), { once: true });
+  document.addEventListener('keydown', onKey, true);
+}
 
 /* ───────────────────────── mindmap tools ───────────────────────── */
 function zoomBy(factor) {
@@ -450,12 +669,12 @@ function zoomBy(factor) {
   c.x = px - (px - c.x) * (ns / c.s);
   c.y = py - (py - c.y) * (ns / c.s);
   c.s = ns;
-  applyCamera(); saveSoon();
+  applyCamera(); saveSoon(true);
 }
 
 function resetZoom() {
   const c = map().camera;
-  c.s = 1; applyCamera(); saveSoon();
+  c.s = 1; applyCamera(); saveSoon(true);
 }
 
 function fitView() {
@@ -475,7 +694,7 @@ function fitView() {
   m.camera.s = s;
   m.camera.x = (rect.width - (maxX - minX) * s) / 2 - minX * s;
   m.camera.y = (rect.height - (maxY - minY) * s) / 2 - minY * s;
-  applyCamera(); saveSoon();
+  applyCamera(); saveSoon(true);
 }
 
 function autoLayout() {
@@ -528,6 +747,19 @@ function newMindNode() {
   openNodeModal(n.id, true);
 }
 
+function newMindNodeAt(world) {
+  const n = {
+    id: uid(), title: 'New idea', notes: '', color: PALETTE[Math.floor(Math.random() * 5)],
+    parentId: null, priority: '', due: '', tags: [],
+    mind: { x: Math.round(world.x - 100), y: Math.round(world.y - 30) },
+    kanban: null, collapsed: false,
+  };
+  map().nodes[n.id] = n;
+  ui.selected = n.id;
+  save(); render();
+  openNodeModal(n.id, true);
+}
+
 function addChild(parentId) {
   const p = node(parentId);
   const n = {
@@ -554,6 +786,52 @@ function duplicateNode(id) {
   toast('⧉ Duplicated');
 }
 
+/* ───────────────────────── copy & paste ───────────────────────── */
+let clipNode = null;
+function copyNode(id) {
+  const n = node(id);
+  if (!n) return;
+  clipNode = deepClone(n);
+  toast(`📋 Copied “${n.title}”`);
+}
+function centerWorld() {
+  const rect = els.mindCanvas.getBoundingClientRect();
+  const c = map().camera;
+  return { x: (rect.width / 2 - c.x) / c.s, y: (rect.height / 2 - c.y) / c.s };
+}
+function pasteNode(at) {
+  if (!clipNode) return toast('Clipboard is empty — copy a node first (Ctrl+C)');
+  const m = map();
+  const copy = deepClone(clipNode);
+  copy.id = uid();
+  copy.links = (copy.links || []).filter((x) => m.nodes[x] && x !== copy.id);
+  if (at) copy.mind = { x: Math.round(at.x - 100), y: Math.round(at.y - 30) };
+  else if (copy.mind) copy.mind = { x: copy.mind.x + 46, y: copy.mind.y + 46 };
+  else copy.mind = centerWorld();
+  m.nodes[copy.id] = copy;
+  ui.selected = copy.id;
+  save(); render();
+  toast('📌 Pasted');
+}
+function pasteKanbanCard() {
+  if (!clipNode) return toast('Clipboard is empty — copy a card first (Ctrl+C)');
+  const m = map();
+  const col = m.columns[0];
+  const copy = deepClone(clipNode);
+  copy.id = uid();
+  copy.links = (copy.links || []).filter((x) => m.nodes[x] && x !== copy.id);
+  copy.kanban = { col: col.id, order: cardsIn(col.id).length };
+  m.nodes[copy.id] = copy;
+  ui.selected = copy.id;
+  save(); render();
+  toast('📌 Pasted card');
+}
+
+function collapseAll(v) {
+  allNodes().forEach((n) => { if (childrenOf(n.id).length) n.collapsed = v; });
+  save(); render();
+}
+
 function deleteNode(id) {
   const n = node(id);
   if (!n) return;
@@ -565,6 +843,7 @@ function deleteNode(id) {
   const m = map();
   delete m.nodes[id];
   desc.forEach((d) => delete m.nodes[d.id]);
+  allNodes().forEach((o) => { if (o.links) o.links = o.links.filter((x) => x !== id && m.nodes[x]); });
   if (n.parentId && m.nodes[n.parentId]) m.nodes[n.parentId].collapsed = false;
   m.columns.forEach((c) => reindexColumn(c.id));
   if (ui.selected === id) ui.selected = null;
@@ -699,9 +978,8 @@ function buildKbCard(n, colId) {
   el.draggable = true;
   el.dataset.id = n.id;
   el.style.setProperty('--nc', n.color);
-  if (ui.search) {
-    if (matchesAny(n)) el.classList.add('search-match'); else el.classList.add('search-dim');
-  }
+  const dim = dimClass(n);
+  if (dim) el.classList.add(dim);
   const chips = [];
   if (n.priority) chips.push(`<span class="chip prio-${n.priority}">${n.priority === 'high' ? '🔴' : n.priority === 'medium' ? '🟡' : '🟢'} ${n.priority}</span>`);
   if (n.due) {
@@ -824,6 +1102,32 @@ function newKanbanCard() {
 let modalNodeId = null;
 let modalColor = null;
 
+function renderLinkChips(n) {
+  const row = $('#fLinks');
+  row.innerHTML = '';
+  const linked = (n.links || []).map((lid) => node(lid)).filter(Boolean);
+  if (!linked.length) {
+    row.innerHTML = '<span class="link-hint">No links yet — drag the 🔗 handle from a node onto another node to connect them.</span>';
+    return;
+  }
+  for (const t of linked) {
+    const chip = document.createElement('span');
+    chip.className = 'link-chip';
+    const label = document.createElement('span');
+    label.textContent = t.title;
+    const btn = document.createElement('button');
+    btn.textContent = '×';
+    btn.title = 'Remove link';
+    btn.addEventListener('click', () => {
+      toggleLink(n.id, t.id);
+      const fresh = node(n.id);
+      if (fresh) renderLinkChips(fresh);
+    });
+    chip.append(label, btn);
+    row.appendChild(chip);
+  }
+}
+
 function openNodeModal(id, selectTitle = false) {
   const n = node(id);
   if (!n) return;
@@ -835,6 +1139,7 @@ function openNodeModal(id, selectTitle = false) {
   $('#fPriority').value = n.priority || '';
   $('#fDue').value = n.due || '';
   $('#fTags').value = (n.tags || []).join(', ');
+  renderLinkChips(n);
 
   // parent select (exclude self + descendants to avoid cycles)
   const forbidden = new Set([id, ...descendants(id).map((d) => d.id)]);
@@ -880,8 +1185,45 @@ function openNodeModal(id, selectTitle = false) {
 function closeModals() {
   els.modalOverlay.classList.add('hidden');
   els.helpOverlay.classList.add('hidden');
+  $('#bulkOverlay').classList.add('hidden');
   modalNodeId = null;
 }
+
+/* ───────────────────────── bulk add ───────────────────────── */
+function openBulkModal() {
+  const parent = ui.selected ? node(ui.selected) : null;
+  $('#bulkParentInfo').innerHTML = parent
+    ? `New nodes will be children of <b>${esc(parent.title)}</b>`
+    : 'No node selected — new nodes will be <b>roots</b>. Select a node first to nest them.';
+  $('#bulkText').value = '';
+  $('#bulkOverlay').classList.remove('hidden');
+  setTimeout(() => $('#bulkText').focus(), 60);
+}
+function bulkAdd() {
+  const lines = $('#bulkText').value.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) { $('#bulkText').focus(); return; }
+  const m = map();
+  const parent = ui.selected ? node(ui.selected) : null;
+  const base = parent?.mind ? { x: parent.mind.x + 310, y: parent.mind.y + 20 } : centerWorld();
+  lines.forEach((title, i) => {
+    const n = {
+      id: uid(), title, notes: '',
+      color: parent ? parent.color : PALETTE[Math.floor(Math.random() * 5)],
+      parentId: parent ? parent.id : null, priority: '', due: '', tags: [],
+      mind: { x: base.x + Math.round(Math.random() * 30 - 15), y: base.y + i * 130 },
+      kanban: null, collapsed: false,
+    };
+    m.nodes[n.id] = n;
+  });
+  if (parent) parent.collapsed = false;
+  $('#bulkOverlay').classList.add('hidden');
+  save(); render();
+  toast(`＋ Added ${lines.length} node${lines.length === 1 ? '' : 's'}`);
+}
+$('#bulkAdd').addEventListener('click', bulkAdd);
+$('#bulkText').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); bulkAdd(); }
+});
 
 $('#fSave').addEventListener('click', () => {
   const n = node(modalNodeId);
@@ -918,6 +1260,9 @@ els.modalOverlay.addEventListener('click', (e) => {
 els.helpOverlay.addEventListener('click', (e) => {
   if (e.target === els.helpOverlay || e.target.closest('[data-close]')) closeModals();
 });
+$('#bulkOverlay').addEventListener('click', (e) => {
+  if (e.target === $('#bulkOverlay') || e.target.closest('[data-close]')) closeModals();
+});
 
 /* ───────────────────────── context menu ───────────────────────── */
 function nodeCtxItems(id) {
@@ -926,6 +1271,11 @@ function nodeCtxItems(id) {
     { label: '✎ Edit…', fn: () => openNodeModal(id) },
     ...(ui.view === 'mind' ? [{ label: '＋ Add child', fn: () => addChild(id) }] : []),
     { label: '⧉ Duplicate', fn: () => duplicateNode(id) },
+    ...(ui.view === 'mind' && ui.selected && ui.selected !== id && node(ui.selected) ? [{
+      label: (isLinked(id, ui.selected) ? '🔗 Unlink from ' : '🔗 Link with ') + `“${node(ui.selected).title}”`,
+      fn: () => toggleLink(id, ui.selected),
+    }] : []),
+    { label: '📋 Copy', fn: () => copyNode(id) },
     { sep: true },
     ...(n.mind ? [{ label: '🧠 Remove mindmap position', fn: () => { n.mind = null; save(); render(); } }] : []),
     ...(n.kanban ? [{ label: '📋 Remove kanban slot', fn: () => { const old = n.kanban.col; n.kanban = null; reindexColumn(old); save(); render(); } }] : []),
@@ -1052,6 +1402,471 @@ $('#importFile').addEventListener('change', (e) => {
   reader.readAsText(file);
 });
 
+/* ───────────────────────── mindmap image (canvas) ───────────────────────── */
+function roundRectPath(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function paintToCanvas(draw, scale = 2) {
+  const c = document.createElement('canvas');
+  c.width = Math.ceil(draw.w * scale);
+  c.height = Math.ceil(draw.h * scale);
+  const ctx = c.getContext('2d');
+  ctx.scale(scale, scale);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, draw.w, draw.h);
+  for (const cmd of draw.cmds) {
+    if (cmd.op === 'text') {
+      ctx.font = `${cmd.bold ? '700' : '500'} ${cmd.size}px Inter, system-ui, -apple-system, sans-serif`;
+      ctx.fillStyle = cmd.color || '#1e293b';
+      ctx.textAlign = cmd.align === 'center' ? 'center' : 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(cmd.str, cmd.x, cmd.y);
+    } else if (cmd.op === 'line') {
+      ctx.save();
+      ctx.strokeStyle = cmd.color;
+      ctx.lineWidth = cmd.width || 1;
+      if (cmd.dash) ctx.setLineDash(cmd.dash);
+      ctx.beginPath();
+      ctx.moveTo(cmd.x1, cmd.y1);
+      ctx.lineTo(cmd.x2, cmd.y2);
+      ctx.stroke();
+      ctx.restore();
+    } else if (cmd.op === 'curve') {
+      ctx.save();
+      ctx.strokeStyle = cmd.color;
+      ctx.lineWidth = cmd.width || 1;
+      ctx.beginPath();
+      ctx.moveTo(cmd.x1, cmd.y1);
+      ctx.bezierCurveTo(cmd.cx1, cmd.cy1, cmd.cx2, cmd.cy2, cmd.x2, cmd.y2);
+      ctx.stroke();
+      ctx.restore();
+    } else if (cmd.op === 'roundrect') {
+      roundRectPath(ctx, cmd.x, cmd.y, cmd.w, cmd.h, cmd.r ?? 8);
+      if (cmd.fill) { ctx.fillStyle = cmd.fill; ctx.fill(); }
+      if (cmd.stroke) { ctx.strokeStyle = cmd.stroke; ctx.lineWidth = cmd.sw ?? 1; ctx.stroke(); }
+    }
+  }
+  return c;
+}
+
+function nodeMetaParts(n) {
+  const parts = [];
+  if (n.priority) parts.push((n.priority === 'high' ? '🔴 ' : n.priority === 'medium' ? '🟡 ' : '🟢 ') + n.priority);
+  if (n.due) parts.push('📅 ' + n.due + (isOverdue(n) ? ' ⚠ overdue' : ''));
+  (n.tags || []).forEach((t) => parts.push('#' + t));
+  return parts;
+}
+
+/* ───────────────────────── export: Word ───────────────────────── */
+const MIME_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+function appendWordTree(m, n, level, blocks, lay) {
+  const kids = (lay.childOrder[n.id] || []).map((id) => m.nodes[id]).filter(Boolean);
+  for (const k of kids) {
+    blocks.push({ t: 'h', level: Math.min(9, level), text: k.title });
+    const meta = nodeMetaParts(k).join(' · ');
+    if (meta) blocks.push({ t: 'p', text: meta, color: '64748B', size: 18 });
+    if (k.notes && k.notes.trim()) {
+      for (const line of k.notes.trim().split('\n')) {
+        blocks.push({ t: 'p', text: line, italic: true, color: '475569', size: 20 });
+      }
+    }
+    appendWordTree(m, k, level + 1, blocks, lay);
+  }
+}
+
+async function exportWord() {
+  const m = map();
+  if (!Object.keys(m.nodes).length) return toast('⚠ Nothing to export');
+  toast('📄 Building Word document…');
+  try {
+    const blocks = [{ t: 'title', text: m.name }];
+    blocks.push({ t: 'p', text: 'Exported from MindMagic · ' + new Date().toLocaleDateString(), color: '94A3B8', size: 18 });
+    const images = [];
+    const rs = roots();
+    for (let i = 0; i < rs.length; i++) {
+      const r = rs[i];
+      const draw = mindmapDrawCommands(m, r.id);
+      if (draw) {
+        const fit = Math.min(1, 620 / draw.w);
+        const canvas = paintToCanvas(draw, 2);
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        images.push({ rId: 'rId' + (100 + i), name: `image${i + 1}.png`, bytes });
+        blocks.push({ t: 'h', level: 1, text: r.title });
+        blocks.push({ t: 'image', rid: 'rId' + (100 + i), cx: Math.round(draw.w * fit * 9525), cy: Math.round(draw.h * fit * 9525), name: 'Mindmap' });
+        appendWordTree(m, r, 2, blocks, draw);
+      } else {
+        blocks.push({ t: 'h', level: 1, text: r.title });
+      }
+      if (i < rs.length - 1) blocks.push({ t: 'pagebreak' });
+    }
+    blocks.push({ t: 'pagebreak' }, { t: 'h', level: 1, text: `📋 Board — ${m.name}` });
+    const colName = (id) => m.columns.find((c) => c.id === id)?.name || '';
+    for (const col of m.columns) {
+      blocks.push({ t: 'h', level: 2, text: col.name + (col.done ? ' ✅' : '') });
+      const cards = cardsIn(col.id);
+      if (!cards.length) blocks.push({ t: 'p', text: '—', color: '94A3B8', size: 18 });
+      for (const n of cards) {
+        const meta = nodeMetaParts(n).join(' · ');
+        blocks.push({ t: 'p', text: '• ' + n.title + (meta ? ' · ' + meta : ''), size: 21 });
+      }
+    }
+    const zip = docxFromBlocks(blocks, images);
+    downloadBlob(fileBase() + '.docx', new Blob([zip], { type: MIME_DOCX }));
+    toast('📄 Word document exported');
+  } catch (err) { console.error(err); toast('⚠ Word export failed'); }
+}
+
+/* ───────────────────────── export: Excel ───────────────────────── */
+function exportExcel() {
+  const m = map();
+  if (!Object.keys(m.nodes).length) return toast('⚠ Nothing to export');
+  try {
+    const colName = (id) => m.columns.find((c) => c.id === id)?.name || '';
+    const outline = [['Level', 'Title', 'Parent', 'Notes', 'Priority', 'Due', 'Tags', 'Kanban column', 'On mindmap']];
+    for (const r of roots()) {
+      const lay = radialLayout(m.nodes, r.id);
+      const walk = (n, depth) => {
+        outline.push([
+          depth + 1, n.title,
+          n.parentId ? (m.nodes[n.parentId]?.title || '') : '',
+          n.notes || '', n.priority || '', n.due || '',
+          (n.tags || []).join(', '),
+          n.kanban ? colName(n.kanban.col) : '',
+          n.mind ? 'yes' : 'no',
+        ]);
+        (lay.childOrder[n.id] || []).map((id) => m.nodes[id]).filter(Boolean).forEach((k) => walk(k, depth + 1));
+      };
+      walk(r, 0);
+    }
+    const tasks = [['Title', 'Column', 'Priority', 'Due', 'Overdue', 'Tags', 'Notes', 'Mindmap']];
+    const sorted = [...allNodes()].sort((a, b) => {
+      const ca = a.kanban ? m.columns.findIndex((c) => c.id === a.kanban.col) : 999;
+      const cb = b.kanban ? m.columns.findIndex((c) => c.id === b.kanban.col) : 999;
+      return ca - cb || (a.kanban?.order ?? 0) - (b.kanban?.order ?? 0);
+    });
+    for (const n of sorted) {
+      tasks.push([n.title, n.kanban ? colName(n.kanban.col) : 'Unassigned', n.priority || '', n.due || '', isOverdue(n) ? 'yes' : '', (n.tags || []).join(', '), n.notes || '', n.mind ? 'placed' : 'tray']);
+    }
+    const cols = [['Column', 'Status', 'Cards']];
+    for (const col of m.columns) cols.push([col.name, col.done ? 'Done-column' : 'Active', cardsIn(col.id).length]);
+    const zip = xlsxFromSheets([
+      { name: 'Mindmap outline', rows: outline, widths: [6, 34, 20, 30, 9, 11, 16, 14, 10] },
+      { name: 'Tasks', rows: tasks, widths: [34, 14, 9, 11, 9, 16, 30, 9] },
+      { name: 'Columns', rows: cols, widths: [18, 13, 7] },
+    ]);
+    downloadBlob(fileBase() + '.xlsx', new Blob([zip], { type: MIME_XLSX }));
+    toast('📊 Excel workbook exported');
+  } catch (err) { console.error(err); toast('⚠ Excel export failed'); }
+}
+
+/* ───────────────────────── export: PDF ───────────────────────── */
+function exportPdf() {
+  const m = map();
+  if (!Object.keys(m.nodes).length) return toast('⚠ Nothing to export');
+  try {
+    const pages = [];
+    for (const r of roots()) {
+      const draw = mindmapDrawCommands(m, r.id);
+      if (draw) pages.push(pdfDiagramPage(draw, 842, 595, m.name));
+    }
+    const colName = (id) => m.columns.find((c) => c.id === id)?.name || '';
+    let page = { w: 595, h: 842, cmds: [] };
+    pages.push(page);
+    let y = 64;
+    const LINE = (str, o) => {
+      const lines = pdfWrap(str, o.maxW, o.size, o.bold);
+      for (const ln of lines) {
+        if (y > 796) { page = { w: 595, h: 842, cmds: [] }; pages.push(page); y = 64; }
+        page.cmds.push({ op: 'text', x: o.x, y, str: ln, size: o.size, bold: o.bold, italic: o.italic, color: o.color });
+        y += o.size + (o.gap ?? 5);
+      }
+    };
+    const sizes = [17, 13, 11.5, 10.5, 10, 9.5, 9, 9, 9];
+    for (const r of roots()) {
+      const lay = radialLayout(m.nodes, r.id);
+      const walk = (n, depth) => {
+        const x = 50 + Math.min(depth, 6) * 16;
+        const maxW = 495 - Math.min(depth, 6) * 16;
+        LINE(n.title, { x, maxW, size: sizes[Math.min(depth, 8)], bold: depth < 2, color: depth === 0 ? '#6D28D9' : '#1e293b' });
+        const meta = nodeMetaParts(n).join(' · ');
+        if (meta) LINE(meta + (n.kanban ? ' · ' + colName(n.kanban.col) : ''), { x, maxW, size: 8.5, color: '#64748b' });
+        if (n.notes && n.notes.trim()) {
+          for (const ln of n.notes.trim().split('\n')) LINE(ln, { x, maxW, size: 9, italic: true, color: '#475569' });
+        }
+        y += 3;
+        (lay.childOrder[n.id] || []).map((id) => m.nodes[id]).filter(Boolean).forEach((k) => walk(k, depth + 1));
+      };
+      walk(r, 0);
+      y += 14;
+    }
+    LINE(`Board — ${m.name}`, { x: 50, maxW: 495, size: 17, bold: true, color: '#6D28D9' });
+    y += 4;
+    for (const col of m.columns) {
+      LINE(col.name + (col.done ? ' (done)' : ''), { x: 50, maxW: 495, size: 12, bold: true });
+      const cards = cardsIn(col.id);
+      if (!cards.length) LINE('-', { x: 66, maxW: 479, size: 9.5, color: '#64748b' });
+      for (const n of cards) {
+        const meta = nodeMetaParts(n).join(' · ');
+        LINE('- ' + n.title + (meta ? ' · ' + meta : ''), { x: 66, maxW: 479, size: 9.5 });
+      }
+      y += 6;
+    }
+    downloadBlob(fileBase() + '.pdf', pdfFromPages(pages, { title: m.name }));
+    toast('🧾 PDF exported');
+  } catch (err) { console.error(err); toast('⚠ PDF export failed'); }
+}
+
+/* ───────────────────────── export: PNG & Markdown ───────────────────────── */
+async function exportPng() {
+  const m = map();
+  const parts = roots().map((r) => ({ draw: mindmapDrawCommands(m, r.id) })).filter((x) => x.draw);
+  if (!parts.length) return toast('⚠ Nothing to export');
+  try {
+    const gap = 70;
+    const totalW = Math.max(...parts.map((p) => p.draw.w));
+    const totalH = parts.reduce((s, p) => s + p.draw.h, 0) + gap * (parts.length - 1);
+    const scale = 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(totalW * scale);
+    canvas.height = Math.ceil(totalH * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, totalW, totalH);
+    let oy = 0;
+    for (const { draw } of parts) {
+      const part = paintToCanvas(draw, scale);
+      ctx.drawImage(part, (totalW - draw.w) / 2, oy, draw.w, draw.h);
+      oy += draw.h + gap;
+    }
+    canvas.toBlob((b) => {
+      if (!b) { console.warn('PNG encode returned null for canvas', canvas.width, 'x', canvas.height); return toast('⚠ PNG export failed'); }
+      downloadBlob(fileBase() + '-mindmap.png', b);
+      toast('🖼 PNG exported');
+    }, 'image/png');
+  } catch (err) { console.error(err); toast('⚠ PNG export failed'); }
+}
+
+function exportMarkdown() {
+  const m = map();
+  if (!Object.keys(m.nodes).length) return toast('⚠ Nothing to export');
+  try {
+    const colName = (id) => m.columns.find((c) => c.id === id)?.name || '';
+    const out = [`# ${m.name}`, '', `> Exported from MindMagic · ${new Date().toLocaleDateString()}`, ''];
+    for (const r of roots()) {
+      const lay = radialLayout(m.nodes, r.id);
+      const walk = (n, depth) => {
+        out.push('', '#'.repeat(Math.min(depth + 1, 6)) + ' ' + n.title);
+        const meta = nodeMetaParts(n).join(' · ');
+        if (meta) out.push('', '*' + meta + '*');
+        if (n.kanban) out.push('', `*📋 ${colName(n.kanban.col)}*`);
+        if (n.notes && n.notes.trim()) {
+          out.push('');
+          for (const ln of n.notes.trim().split('\n')) out.push('> ' + ln);
+        }
+        (lay.childOrder[n.id] || []).map((id) => m.nodes[id]).filter(Boolean).forEach((k) => walk(k, depth + 1));
+      };
+      walk(r, 0);
+    }
+    out.push('', '## 📋 Board', '');
+    for (const col of m.columns) {
+      out.push(`### ${col.name}${col.done ? ' ✅' : ''}`, '');
+      const cards = cardsIn(col.id);
+      if (!cards.length) out.push('- _empty_');
+      for (const n of cards) {
+        const meta = nodeMetaParts(n).join(' · ');
+        out.push(`- [${col.done ? 'x' : ' '}] ${n.title}${meta ? ' — ' + meta : ''}`);
+      }
+      out.push('');
+    }
+    downloadText(fileBase() + '.md', out.join('\n'), 'text/markdown;charset=utf-8');
+    toast('📝 Markdown exported');
+  } catch (err) { console.error(err); toast('⚠ Markdown export failed'); }
+}
+
+/* ───────────────────────── run locally (download the app) ───────────────────────── */
+const APP_FILES = ['index.html', 'styles.css', 'app.js', 'exporters.js', 'server.js', 'package.json', 'Dockerfile', 'README.md'];
+async function downloadLocalApp() {
+  toast('📦 Bundling MindMagic…');
+  try {
+    const files = [];
+    for (const name of APP_FILES) {
+      try {
+        const res = await fetch(name, { cache: 'no-store' });
+        if (!res.ok) continue;
+        files.push({ name, data: new Uint8Array(await res.arrayBuffer()) });
+      } catch { /* file not reachable — skip */ }
+    }
+    if (!files.some((f) => f.name === 'index.html')) throw new Error('app files unreachable');
+    downloadBlob('mindmagic.zip', new Blob([zipBuild(files)], { type: 'application/zip' }));
+    toast('📦 Saved mindmagic.zip — unzip & run “node server.js”, or just open index.html');
+  } catch (err) {
+    console.warn('bundle failed', err);
+    toast('⚠ Can\'t bundle from a file:// page — grab the code from GitHub instead');
+  }
+}
+$('#runLocalBtn').addEventListener('click', downloadLocalApp);
+
+/* ───────────────────────── save / load workspace file ───────────────────────── */
+let fileHandle = null;
+let fileWriteTimer = null;
+
+function workspaceJson() {
+  return JSON.stringify({ app: 'mindmagic', version: 1, savedAt: new Date().toISOString(), settings: state.settings, maps: state.maps }, null, 2);
+}
+
+/* remember the workspace file handle between visits (Chrome/Edge) */
+const idb = {
+  _db() {
+    return new Promise((res, rej) => {
+      const rq = indexedDB.open('mindmagic-files', 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore('handles');
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    });
+  },
+  async set(h) {
+    try { const db = await this._db(); db.transaction('handles', 'readwrite').objectStore('handles').put(h, 'workspace'); } catch { /* ignore */ }
+  },
+  async get() {
+    try {
+      const db = await this._db();
+      return await new Promise((res) => {
+        const rq = db.transaction('handles').objectStore('handles').get('workspace');
+        rq.onsuccess = () => res(rq.result || null);
+        rq.onerror = () => res(null);
+      });
+    } catch { return null; }
+  },
+  async del() {
+    try { const db = await this._db(); db.transaction('handles', 'readwrite').objectStore('handles').delete('workspace'); } catch { /* ignore */ }
+  },
+};
+
+function updateSaveMenu() {
+  const el = $('#saveMenuItem');
+  if (!el) return;
+  el.textContent = fileHandle ? `💾 Save to “${fileHandle.name}”` : '💾 Save (Ctrl+S)';
+}
+
+async function writeHandle(h) {
+  const w = await h.createWritable();
+  await w.write(new Blob([workspaceJson()], { type: 'application/json' }));
+  await w.close();
+}
+
+function scheduleFileWrite() {
+  if (!fileHandle) return;
+  clearTimeout(fileWriteTimer);
+  fileWriteTimer = setTimeout(() => saveToDisk(true), 700);
+}
+
+async function saveToDisk(silent) {
+  if (!fileHandle) return false;
+  try {
+    await writeHandle(fileHandle);
+    if (!silent) toast(`💾 Saved to “${fileHandle.name}”`);
+    return true;
+  } catch (err) {
+    console.warn('file save failed', err);
+    fileHandle = null;
+    idb.del();
+    updateSaveMenu();
+    if (!silent) toast('⚠ Could not write to the file — use Save as…');
+    return false;
+  }
+}
+
+async function saveAsFile() {
+  if (!('showSaveFilePicker' in window)) {
+    downloadText('mindmagic-workspace.json', workspaceJson(), 'application/json');
+    toast('⬇ Downloaded workspace file (direct save not supported in this browser)');
+    return;
+  }
+  try {
+    fileHandle = await window.showSaveFilePicker({
+      suggestedName: 'mindmagic-workspace.json',
+      types: [{ description: 'MindMagic workspace', accept: { 'application/json': ['.json'] } }],
+    });
+  } catch { return; /* user cancelled */ }
+  await saveToDisk();
+  idb.set(fileHandle);
+  updateSaveMenu();
+}
+
+function applyWorkspace(data) {
+  const incoming = data.maps || (data.map ? [data.map] : null);
+  if (!Array.isArray(incoming) || !incoming.length) throw new Error('bad file');
+  for (const mp of incoming) {
+    if (!mp.nodes || !Array.isArray(mp.columns)) throw new Error('bad map');
+  }
+  state.maps = incoming;
+  if (data.settings && data.settings.theme) state.settings.theme = data.settings.theme;
+  state.activeMap = state.maps[0].id;
+  ui.selected = null;
+}
+
+async function openFromDisk() {
+  if (!('showOpenFilePicker' in window)) { $('#openFile').click(); return; }
+  let handles;
+  try {
+    handles = await window.showOpenFilePicker({
+      types: [{ description: 'MindMagic workspace', accept: { 'application/json': ['.json'] } }],
+    });
+  } catch { return; /* user cancelled */ }
+  try {
+    const file = await handles[0].getFile();
+    const data = JSON.parse(await file.text());
+    const count = (data.maps || [data.map]).filter(Boolean).length;
+    if (!confirm(`Replace your current workspace with ${count} map(s) from “${file.name}”?`)) return;
+    applyWorkspace(data);
+    fileHandle = handles[0];
+    idb.set(fileHandle);
+    save(); applyTheme(); render(); updateSaveMenu();
+    toast(`📂 Opened “${fileHandle.name}”`);
+  } catch (err) { console.error(err); toast('⚠ Could not open that file'); }
+}
+
+$('#openFile').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const data = JSON.parse(reader.result);
+      const count = (data.maps || [data.map]).filter(Boolean).length;
+      if (!confirm(`Replace your current workspace with ${count} map(s) from “${file.name}”?`)) return;
+      applyWorkspace(data);
+      fileHandle = null;
+      save(); applyTheme(); render(); updateSaveMenu();
+      toast('📂 Workspace loaded');
+    } catch { toast('⚠ Could not open that file'); }
+    e.target.value = '';
+  };
+  reader.readAsText(file);
+});
+
+/* restore the workspace file handle on boot, if permission is still granted */
+(async () => {
+  const h = await idb.get();
+  if (!h) return;
+  try {
+    const perm = await h.queryPermission({ mode: 'readwrite' });
+    if (perm === 'granted') { fileHandle = h; updateSaveMenu(); }
+  } catch { /* ignore */ }
+})();
+
 /* ───────────────────────── topbar wiring ───────────────────────── */
 $('#newMapBtn').addEventListener('click', newMap);
 $('#addNodeBtn').addEventListener('click', () => { map().view === 'mind' ? newMindNode() : newKanbanCard(); });
@@ -1067,16 +1882,51 @@ document.querySelectorAll('.vt-btn').forEach((btn) => {
     if (m.view === btn.dataset.view) return;
     m.view = btn.dataset.view;
     ui.selected = null;
-    save(); render();
+    save(true); render();
   });
 });
 
 els.mapName.addEventListener('input', () => { map().name = els.mapName.value; saveSoon(); renderSidebar(); });
 
-// search
+// search + quick filter
+let jumpIdx = -1;
 els.searchInput.addEventListener('input', () => {
   ui.search = els.searchInput.value.trim();
   els.searchBox.classList.toggle('has-value', !!ui.search);
+  jumpIdx = -1;
+  render();
+});
+els.searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); jumpToMatch(e.shiftKey ? -1 : 1); }
+});
+function jumpToMatch(dir) {
+  const mind = map().view === 'mind';
+  const matches = allNodes().filter((n) =>
+    matchesSearch(n) && (!ui.filter || filterMatch(n)) && (!mind || (n.mind && isVisible(n))));
+  if (!matches.length) return;
+  jumpIdx = (jumpIdx + dir + matches.length) % matches.length;
+  const n = matches[jumpIdx];
+  ui.selected = n.id;
+  render();
+  if (mind) centerOnNode(n);
+  else {
+    const card = document.querySelector(`.kb-card[data-id="${n.id}"]`);
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+  }
+}
+function centerOnNode(n) {
+  const rect = els.mindCanvas.getBoundingClientRect();
+  const c = map().camera;
+  const el = nodeEls[n.id];
+  const w = el ? el.offsetWidth : 200, h = el ? el.offsetHeight : 70;
+  c.x = rect.width / 2 - (n.mind.x + w / 2) * c.s;
+  c.y = rect.height / 2 - (n.mind.y + h / 2) * c.s;
+  applyCamera();
+  saveSoon(true);
+}
+$('#filterSelect').addEventListener('change', (e) => {
+  ui.filter = e.target.value;
+  jumpIdx = -1;
   render();
 });
 $('#searchClear').addEventListener('click', () => {
@@ -1097,6 +1947,14 @@ els.moreMenu.addEventListener('click', (e) => {
   const action = e.target.closest('[data-action]')?.dataset.action;
   els.moreMenu.classList.add('hidden');
   if (!action) return;
+  if (action === 'export-word') exportWord();
+  if (action === 'export-excel') exportExcel();
+  if (action === 'export-pdf') exportPdf();
+  if (action === 'export-png') exportPng();
+  if (action === 'export-md') exportMarkdown();
+  if (action === 'save') { fileHandle ? saveToDisk() : saveAsFile(); }
+  if (action === 'save-as') saveAsFile();
+  if (action === 'open-file') openFromDisk();
   if (action === 'export-map') exportMap();
   if (action === 'export-all') exportAll();
   if (action === 'import') $('#importFile').click();
@@ -1110,7 +1968,7 @@ function applyTheme() {
 }
 $('#themeBtn').addEventListener('click', () => {
   state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
-  applyTheme(); save();
+  applyTheme(); save(true);
 });
 
 // help
@@ -1122,14 +1980,29 @@ document.addEventListener('keydown', (e) => {
 
   if (e.key === 'Escape') {
     if (!els.ctxMenu.classList.contains('hidden')) { hideCtx(); return; }
-    if (!els.modalOverlay.classList.contains('hidden') || !els.helpOverlay.classList.contains('hidden')) { closeModals(); return; }
+    if (!els.modalOverlay.classList.contains('hidden') || !els.helpOverlay.classList.contains('hidden') || !$('#bulkOverlay').classList.contains('hidden')) { closeModals(); return; }
     if (ui.search) { els.searchInput.value = ''; ui.search = ''; els.searchBox.classList.remove('has-value'); render(); els.searchInput.blur(); }
     return;
+  }
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === 's') { e.preventDefault(); fileHandle ? saveToDisk() : saveAsFile(); return; }
+    if (k === 'o') { e.preventDefault(); openFromDisk(); return; }
+    if (k === 'z' && !e.shiftKey && !typing) { e.preventDefault(); undo(); return; }
+    if (((k === 'z' && e.shiftKey) || k === 'y') && !typing) { e.preventDefault(); redo(); return; }
+    if (k === 'c' && !typing && ui.selected) { e.preventDefault(); copyNode(ui.selected); return; }
+    if (k === 'v' && !typing && clipNode) {
+      e.preventDefault();
+      map().view === 'mind' ? pasteNode(centerWorld()) : pasteKanbanCard();
+      return;
+    }
+    return; // other Ctrl/Cmd combos: leave to the browser
   }
   if (typing) return;
 
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); map().view === 'mind' ? newMindNode() : newKanbanCard(); }
-  else if (e.key === 'v' || e.key === 'V') { const m = map(); m.view = m.view === 'mind' ? 'kanban' : 'mind'; ui.selected = null; save(); render(); }
+  else if (e.key === 'v' || e.key === 'V') { const m = map(); m.view = m.view === 'mind' ? 'kanban' : 'mind'; ui.selected = null; save(true); render(); }
   else if (e.key === '/') { e.preventDefault(); els.searchInput.focus(); }
   else if (e.key === '?') { els.helpOverlay.classList.remove('hidden'); }
   else if (e.key === 'l' || e.key === 'L') { if (map().view === 'mind') autoLayout(); }
@@ -1141,6 +2014,8 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* ───────────────────────── boot ───────────────────────── */
+histAnchor = JSON.stringify(state);
+updateSaveMenu();
 applyTheme();
 render();
 

@@ -433,7 +433,7 @@ function xlsxFromSheets(sheets) {
     '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
 
   const overrides = sheets.map((s, i) =>
-    `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${NS.replace('main', 'main')}.worksheet+xml"/>`).join('');
+    `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
   const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' +
     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
     '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
