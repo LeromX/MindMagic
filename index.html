@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MindMagic — Mindmap & Kanban</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🧠</text></svg>">
+</head>
+<body>
+
+<!-- ═══════════════ SIDEBAR ═══════════════ -->
+<aside id="sidebar">
+  <div class="brand">
+    <div class="brand-logo">🧠</div>
+    <div class="brand-text">
+      <span class="brand-name">MindMagic</span>
+      <span class="brand-sub">mindmap · kanban</span>
+    </div>
+  </div>
+
+  <button id="newMapBtn" class="btn btn-accent btn-block">
+    <span class="glyph">✦</span> New mindmap
+  </button>
+
+  <div class="sidebar-label">Maps</div>
+  <div id="mapList" class="map-list"></div>
+
+  <div class="sidebar-footer">
+    <button id="helpBtn" class="btn btn-ghost btn-block"><span class="glyph">?</span> Shortcuts &amp; help</button>
+    <button id="themeBtn" class="btn btn-ghost btn-block"><span class="glyph" id="themeGlyph">🌗</span> Theme</button>
+  </div>
+</aside>
+
+<!-- ═══════════════ MAIN ═══════════════ -->
+<main id="main">
+  <header id="topbar">
+    <div class="topbar-left">
+      <input id="mapName" class="map-name" spellcheck="false" autocomplete="off">
+      <div id="mapStats" class="map-stats"></div>
+    </div>
+
+    <div class="view-toggle" id="viewToggle">
+      <div class="view-thumb"></div>
+      <button data-view="mind" class="vt-btn active">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="12" r="2.4"/><circle cx="18" cy="5.5" r="2.4"/><circle cx="18" cy="18.5" r="2.4"/><path d="M7.2 11 15.8 6.4M7.2 13l8.6 4.6"/></svg>
+        Mindmap
+      </button>
+      <button data-view="kanban" class="vt-btn">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3.5" y="3.5" width="5" height="17" rx="1.4"/><rect x="10.5" y="3.5" width="5" height="11" rx="1.4"/><rect x="17.5" y="3.5" width="5" height="14" rx="1.4"/></svg>
+        Kanban
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <div id="progressWrap" class="progress-wrap" title="Kanban progress">
+        <div class="progress-label"><span id="progressText">0%</span></div>
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+      </div>
+
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.4-3.4"/></svg>
+        <input id="searchInput" type="text" placeholder="Search… ( / )" spellcheck="false" autocomplete="off">
+        <button id="searchClear" class="search-clear" title="Clear">×</button>
+      </div>
+
+      <select id="filterSelect" class="filter-select" title="Quick filter">
+        <option value="">🔀 All</option>
+        <option value="overdue">🔴 Overdue</option>
+        <option value="high">🔥 High priority</option>
+        <option value="today">📅 Due today</option>
+        <option value="week">📅 Due this week</option>
+        <option value="notes">📝 Has notes</option>
+        <option value="unplaced">🧺 Unplaced</option>
+      </select>
+
+      <div class="tool-group" data-view-only="mind">
+        <button id="zoomOutBtn" class="btn btn-tool" title="Zoom out ( − )">−</button>
+        <button id="zoomLabel" class="zoom-label" title="Reset zoom ( 0 )">100%</button>
+        <button id="zoomInBtn" class="btn btn-tool" title="Zoom in ( + )">+</button>
+        <button id="fitBtn" class="btn btn-tool" title="Fit to screen">⛶</button>
+        <button id="layoutBtn" class="btn btn-tool" title="Auto-arrange nodes ( L )">✨</button>
+      </div>
+
+      <button id="addNodeBtn" class="btn btn-accent" title="New node / card ( N )"><span class="glyph">＋</span> New</button>
+
+      <div class="menu-wrap">
+        <button id="moreBtn" class="btn btn-tool" title="More">⋯</button>
+        <div id="moreMenu" class="dropdown hidden">
+          <button data-action="export-word" class="dropdown-item">📄 Export as Word (.docx)</button>
+          <button data-action="export-excel" class="dropdown-item">📊 Export as Excel (.xlsx)</button>
+          <button data-action="export-pdf" class="dropdown-item">🧾 Export as PDF</button>
+          <button data-action="export-png" class="dropdown-item">🖼 Export mindmap as PNG</button>
+          <button data-action="export-md" class="dropdown-item">📝 Export as Markdown</button>
+          <div class="dropdown-sep"></div>
+          <button data-action="save" class="dropdown-item" id="saveMenuItem">💾 Save (Ctrl+S)</button>
+          <button data-action="save-as" class="dropdown-item">💾 Save as…</button>
+          <button data-action="open-file" class="dropdown-item">📂 Open… (Ctrl+O)</button>
+          <div class="dropdown-sep"></div>
+          <button data-action="export-map" class="dropdown-item">⬇ Export map as JSON</button>
+          <button data-action="export-all" class="dropdown-item">⬇ Export everything</button>
+          <button data-action="import" class="dropdown-item">⬆ Import…</button>
+          <div class="dropdown-sep"></div>
+          <button data-action="duplicate-map" class="dropdown-item">⧉ Duplicate map</button>
+          <button data-action="delete-map" class="dropdown-item danger">🗑 Delete map</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <section id="canvasWrap">
+    <!-- ── MINDMAP VIEW ── -->
+    <div id="mindView" class="view">
+      <div id="mindCanvas">
+        <div id="mindGrid"></div>
+        <div id="world">
+          <svg id="mindSvg"></svg>
+          <div id="nodeLayer"></div>
+        </div>
+        <div id="mindEmpty" class="empty-state hidden">
+          <div class="empty-icon">🌱</div>
+          <h3>An empty canvas awaits</h3>
+          <p>Press <b>N</b> or the <b>New</b> button to sprout your first idea.</p>
+        </div>
+      </div>
+
+      <div id="mindTray" class="tray">
+        <div class="tray-head">
+          <span class="tray-title">Unplaced</span>
+          <span class="tray-hint">drag onto canvas →</span>
+        </div>
+        <div id="mindTrayItems" class="tray-items"></div>
+      </div>
+    </div>
+
+    <!-- ── KANBAN VIEW ── -->
+    <div id="kanbanView" class="view hidden">
+      <div id="kbTray" class="tray kb-tray">
+        <div class="tray-head">
+          <span class="tray-title">Unassigned</span>
+          <span class="tray-hint">drag into a column</span>
+        </div>
+        <div id="kbTrayItems" class="tray-items"></div>
+      </div>
+      <div id="kbColumns" class="kb-columns"></div>
+    </div>
+  </section>
+</main>
+
+<!-- ═══════════════ NODE MODAL ═══════════════ -->
+<div id="modalOverlay" class="overlay hidden">
+  <div class="modal" id="nodeModal">
+    <div class="modal-head">
+      <h3 id="modalTitle">Edit node</h3>
+      <button class="modal-close" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>Title</span>
+        <input id="fTitle" type="text" placeholder="What's the idea?" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>Notes</span>
+        <textarea id="fNotes" rows="4" placeholder="Details, links, next steps…"></textarea>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Priority</span>
+          <select id="fPriority">
+            <option value="">None</option>
+            <option value="high">🔴 High</option>
+            <option value="medium">🟡 Medium</option>
+            <option value="low">🟢 Low</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Due date</span>
+          <input id="fDue" type="date">
+        </label>
+        <label class="field">
+          <span>Parent (mindmap)</span>
+          <select id="fParent"></select>
+        </label>
+      </div>
+      <label class="field">
+        <span>Tags <em>(comma separated)</em></span>
+        <input id="fTags" type="text" placeholder="idea, urgent, v2…" autocomplete="off">
+      </label>
+      <div class="field">
+        <span>🔗 Links <em>(cross-connections on the mindmap)</em></span>
+        <div id="fLinks" class="link-row"></div>
+      </div>
+      <div class="field">
+        <span>Color</span>
+        <div id="fColors" class="color-row"></div>
+      </div>
+      <div id="fPositionInfo" class="position-info"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="fDelete" class="btn btn-danger">Delete</button>
+      <div class="spacer"></div>
+      <button class="btn btn-ghost" data-close>Cancel</button>
+      <button id="fSave" class="btn btn-accent">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ HELP MODAL ═══════════════ -->
+<div id="helpOverlay" class="overlay hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Keyboard shortcuts</h3>
+      <button class="modal-close" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <div class="shortcut-grid">
+        <kbd>N</kbd><span>New node / card</span>
+        <kbd>V</kbd><span>Switch mindmap ⇄ kanban</span>
+        <kbd>/</kbd><span>Focus search · <kbd>Enter</kbd> jumps to next match</span>
+        <kbd>Esc</kbd><span>Clear search / close dialogs</span>
+        <kbd>+</kbd> <kbd>−</kbd><span>Zoom in / out (mindmap)</span>
+        <kbd>0</kbd><span>Reset zoom</span>
+        <kbd>L</kbd><span>Auto-arrange mindmap</span>
+        <kbd>F</kbd><span>Fit mindmap to screen</span>
+        <kbd>Del</kbd><span>Delete selected node</span>
+        <kbd>?</kbd><span>This help</span>
+        <kbd>Ctrl+S</kbd><span>Save to your workspace file</span>
+        <kbd>Ctrl+O</kbd><span>Open a workspace file</span>
+        <kbd>Ctrl+Z</kbd> <kbd>Ctrl+Y</kbd><span>Undo / redo</span>
+        <kbd>Ctrl+C</kbd> <kbd>Ctrl+V</kbd><span>Copy / paste selected node</span>
+      </div>
+      <div class="help-note">
+        <p>💡 <b>Every node lives in both worlds.</b> A node created in the mindmap starts without a kanban column; a card created in kanban starts without a mindmap position. Items missing a position appear in the side tray — just drag them where they belong.</p>
+        <p>🔗 <b>Quick-connect anything.</b> Drag the 🔗 handle on a node onto any other node to link them (dashed line). Drag a tray card <i>onto a node</i> to make it a child of that node. Right-click the canvas for more (paste, collapse all…).</p>
+        <p>📤 <b>Export anywhere.</b> Word &amp; PDF render your mindmap radially — first branch at 1 o'clock, moving clockwise — with nodes as headlines and sub-nodes as sub-headlines. Excel gets one sheet per view, plus PNG &amp; Markdown.</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn btn-accent" data-close>Got it</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ BULK ADD MODAL ═══════════════ -->
+<div id="bulkOverlay" class="overlay hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>＋ Add multiple nodes</h3>
+      <button class="modal-close" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <div id="bulkParentInfo" class="position-info"></div>
+      <label class="field">
+        <span>One title per line</span>
+        <textarea id="bulkText" rows="8" placeholder="Idea one&#10;Idea two&#10;Idea three…"></textarea>
+      </label>
+      <div class="help-note" style="margin-top:0">💡 Paste a whole list — every line becomes a node. <b>Ctrl+Enter</b> adds them all.</div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn btn-ghost" data-close>Cancel</button>
+      <button id="bulkAdd" class="btn btn-accent">Add all</button>
+    </div>
+  </div>
+</div>
+
+<!-- context menu -->
+<div id="ctxMenu" class="ctx-menu hidden"></div>
+<!-- toast -->
+<div id="toast" class="toast"></div>
+<input type="file" id="importFile" accept=".json,application/json" class="hidden">
+<input type="file" id="openFile" accept=".json,application/json" class="hidden">
+
+<script src="app.js"></script>
+</body>
+</html>
