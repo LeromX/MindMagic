@@ -43,7 +43,14 @@ const PALETTE = ['#8b5cf6', '#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ef4444
 const COL_COLORS = ['#64748b', '#3b82f6', '#8b5cf6', '#f59e0b', '#10b981', '#ec4899'];
 
 let state = load() || seed();
-const ui = { view: null, search: '', selected: null, animate: false, filter: '' };
+const ui = {
+  view: null, search: '', animate: false, filter: '',
+  multi: new Set(), // several nodes marked with the selection box
+  _selected: null,  // the single selected node
+  get selected() { return this._selected; },
+  set selected(id) { this._selected = id; this.multi.clear(); },
+};
+const isSelected = (id) => ui.selected === id || ui.multi.has(id);
 let saveTimer = null;
 let dragHeight = 54;
 
@@ -340,7 +347,7 @@ function renderMind() {
 
 function buildNodeEl(n) {
   const el = document.createElement('div');
-  el.className = 'mm-node' + (ui.selected === n.id ? ' selected' : '');
+  el.className = 'mm-node' + (isSelected(n.id) ? ' selected' : '');
   el.dataset.id = n.id;
   el.style.left = n.mind.x + 'px';
   el.style.top = n.mind.y + 'px';
@@ -480,6 +487,10 @@ function startNodeDrag(n, el, e) {
     linkId: parent ? parent.id : null, // current connection, sticky during the drag
     targetId: null,                    // node about to take over: connects on release or after a short hold
     relinked: false, holdTimer: null,
+    // dragging one of several selected nodes moves them all and leaves connections alone
+    group: ui.multi.has(n.id)
+      ? [...ui.multi].map(node).filter((g) => g?.mind && g.id !== n.id).map((g) => ({ n: g, ox: g.mind.x, oy: g.mind.y }))
+      : null,
   };
 }
 
@@ -577,7 +588,7 @@ function cancelNodeDrag() {
   const d = endNodeDrag();
   const n = node(d.id);
   if (n?.mind) { n.mind.x = d.ox; n.mind.y = d.oy; }
-  for (const b of d.branch) { b.n.mind.x = b.ox; b.n.mind.y = b.oy; }
+  for (const b of [...d.branch, ...(d.group || [])]) { b.n.mind.x = b.ox; b.n.mind.y = b.oy; }
   render();
 }
 
@@ -604,7 +615,13 @@ function wireNodeEl(el, n) {
     nn.mind.y = ndrag.oy + dy;
     el.style.left = nn.mind.x + 'px';
     el.style.top = nn.mind.y + 'px';
-    updateDragConnection(ndrag, e.shiftKey);
+    if (ndrag.group) {
+      for (const g of ndrag.group) {
+        g.n.mind.x = g.ox + dx; g.n.mind.y = g.oy + dy;
+        const gel = nodeEls[g.n.id];
+        if (gel) { gel.style.left = g.n.mind.x + 'px'; gel.style.top = g.n.mind.y + 'px'; }
+      }
+    } else updateDragConnection(ndrag, e.shiftKey);
     renderLines();
   });
   const up = () => {
@@ -647,24 +664,105 @@ function wireNodeEl(el, n) {
   });
 }
 
-// pan + wheel zoom on canvas background
+/* Canvas background: right-drag (or one finger) pans, left-drag draws a selection box.
+   A right press that never moves is a plain right-click and opens the context menu. */
+const DRAG_SLOP = 4; // px before a press counts as a drag
+
+function startPan(e, onEnd) {
+  const c = map().camera;
+  const start = { x: e.clientX, y: e.clientY, cx: c.x, cy: c.y };
+  let moved = false;
+  const move = (ev) => {
+    const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+    if (!moved && Math.hypot(dx, dy) < DRAG_SLOP) return;
+    if (!moved) { // capture only now: capturing on press would redirect a plain right-click to the canvas
+      moved = true;
+      els.mindCanvas.setPointerCapture(e.pointerId);
+      els.mindCanvas.classList.add('panning');
+    }
+    c.x = start.cx + dx; c.y = start.cy + dy;
+    applyCamera();
+  };
+  const end = (ev) => {
+    els.mindCanvas.classList.remove('panning');
+    els.mindCanvas.removeEventListener('pointermove', move);
+    els.mindCanvas.removeEventListener('pointerup', end);
+    els.mindCanvas.removeEventListener('pointercancel', end);
+    if (moved) saveSoon(true);
+    onEnd?.(moved || ev.type === 'pointercancel');
+  };
+  els.mindCanvas.addEventListener('pointermove', move);
+  els.mindCanvas.addEventListener('pointerup', end);
+  els.mindCanvas.addEventListener('pointercancel', end);
+}
+
+// The contextmenu event comes on press on Linux/macOS but after release on Windows.
+let rightPress = null;   // {menu} while the right button is down; menu = the held-back event
+let swallowMenu = false; // a pan just ended, ignore the contextmenu that follows it
+
+els.mindCanvas.addEventListener('pointerdown', (e) => {
+  swallowMenu = false;
+  if (e.button !== 2) return;
+  const press = rightPress = { menu: null };
+  startPan(e, (panned) => {
+    rightPress = null;
+    if (panned) { swallowMenu = true; setTimeout(() => { swallowMenu = false; }, 100); return; }
+    if (press.menu) press.menu.target.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, clientX: press.menu.clientX, clientY: press.menu.clientY,
+    }));
+  });
+}, true);
+window.addEventListener('contextmenu', (e) => {
+  if (!rightPress && !swallowMenu) return;
+  e.preventDefault(); e.stopPropagation();
+  if (rightPress) rightPress.menu = { target: e.target, clientX: e.clientX, clientY: e.clientY };
+  swallowMenu = false;
+}, true);
+
+function paintSelection() {
+  for (const id in nodeEls) nodeEls[id].classList.toggle('selected', isSelected(id));
+}
+
 els.mindCanvas.addEventListener('pointerdown', (e) => {
   if (e.target.closest('.mm-node') || e.button !== 0) return;
   ui.selected = null;
-  document.querySelectorAll('.mm-node.selected').forEach((x) => x.classList.remove('selected'));
-  const c = map().camera;
-  const start = { x: e.clientX, y: e.clientY, cx: c.x, cy: c.y };
-  els.mindCanvas.classList.add('panning');
+  paintSelection();
+  if (e.pointerType === 'touch') startPan(e); // fingers have no right button
+  else startMarquee(e);
+});
+
+function startMarquee(e) {
+  const from = toWorld(e.clientX, e.clientY);
+  const candidates = visibleNodes().filter((n) => n.mind);
+  let box = null;
   els.mindCanvas.setPointerCapture(e.pointerId);
-  const move = (ev) => { c.x = start.cx + ev.clientX - start.x; c.y = start.cy + ev.clientY - start.y; applyCamera(); };
-  const up = () => {
-    els.mindCanvas.classList.remove('panning');
+  const move = (ev) => {
+    if (!box) {
+      if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < DRAG_SLOP) return;
+      box = document.createElement('div');
+      box.className = 'marquee';
+      els.world.appendChild(box);
+    }
+    const to = toWorld(ev.clientX, ev.clientY);
+    const x = Math.min(from.x, to.x), y = Math.min(from.y, to.y);
+    const w = Math.abs(to.x - from.x), h = Math.abs(to.y - from.y);
+    box.style.cssText = `left:${x}px;top:${y}px;width:${w}px;height:${h}px;border-width:${1.5 / map().camera.s}px`;
+    const hits = candidates.filter((n) => boxGap({ x, y, w, h }, nodeBox(n)) === 0);
+    // one hit is an ordinary selection, so every single-node action keeps working
+    ui.selected = hits.length === 1 ? hits[0].id : null;
+    if (hits.length > 1) hits.forEach((n) => ui.multi.add(n.id));
+    paintSelection();
+  };
+  const end = () => {
+    box?.remove();
     els.mindCanvas.removeEventListener('pointermove', move);
-    saveSoon(true);
+    els.mindCanvas.removeEventListener('pointerup', end);
+    els.mindCanvas.removeEventListener('pointercancel', end);
   };
   els.mindCanvas.addEventListener('pointermove', move);
-  els.mindCanvas.addEventListener('pointerup', up, { once: true });
-});
+  els.mindCanvas.addEventListener('pointerup', end);
+  els.mindCanvas.addEventListener('pointercancel', end);
+}
 
 els.mindCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -980,23 +1078,24 @@ function collapseAll(v) {
   save(); render();
 }
 
-function deleteNode(id) {
-  const n = node(id);
-  if (!n) return;
-  const desc = descendants(id);
-  const msg = desc.length
-    ? `Delete “${n.title}” and its ${desc.length} sub-node${desc.length === 1 ? '' : 's'}?`
-    : `Delete “${n.title}”?`;
-  if (!confirm(msg)) return;
+function deleteNode(id) { deleteNodes([id]); }
+function deleteNodes(ids) {
+  const picked = ids.map(node).filter(Boolean);
+  if (!picked.length) return;
+  const gone = new Set(picked.map((n) => n.id));
+  picked.forEach((n) => descendants(n.id).forEach((d) => gone.add(d.id)));
+  const extra = gone.size - picked.length;
+  const what = picked.length === 1 ? `“${picked[0].title}”` : `${picked.length} nodes`;
+  const whose = picked.length === 1 ? 'its' : 'their';
+  if (!confirm(`Delete ${what}${extra ? ` and ${whose} ${extra} sub-node${extra === 1 ? '' : 's'}` : ''}?`)) return;
   const m = map();
-  delete m.nodes[id];
-  desc.forEach((d) => delete m.nodes[d.id]);
-  allNodes().forEach((o) => { if (o.links) o.links = o.links.filter((x) => x !== id && m.nodes[x]); });
-  if (n.parentId && m.nodes[n.parentId]) m.nodes[n.parentId].collapsed = false;
+  gone.forEach((id) => delete m.nodes[id]);
+  allNodes().forEach((o) => { if (o.links) o.links = o.links.filter((x) => m.nodes[x]); });
+  picked.forEach((n) => { if (n.parentId && m.nodes[n.parentId]) m.nodes[n.parentId].collapsed = false; });
   m.columns.forEach((c) => reindexColumn(c.id));
-  if (ui.selected === id) ui.selected = null;
+  if (gone.has(ui.selected) || ui.multi.size) ui.selected = null;
   save(); render();
-  toast('🗑 Deleted');
+  toast(picked.length === 1 ? '🗑 Deleted' : `🗑 Deleted ${picked.length} nodes`);
 }
 
 /* ───────────────────────── render: kanban ───────────────────────── */
@@ -1414,6 +1513,10 @@ $('#bulkOverlay').addEventListener('click', (e) => {
 
 /* ───────────────────────── context menu ───────────────────────── */
 function nodeCtxItems(id) {
+  if (ui.view === 'mind' && ui.multi.has(id)) {
+    const ids = [...ui.multi];
+    return [{ label: `🗑 Delete ${ids.length} selected nodes`, danger: true, fn: () => deleteNodes(ids) }];
+  }
   const n = node(id);
   return [
     { label: '✎ Edit…', fn: () => openNodeModal(id) },
@@ -2158,7 +2261,7 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === '+' || e.key === '=') { if (map().view === 'mind') zoomBy(1.25); }
   else if (e.key === '-') { if (map().view === 'mind') zoomBy(0.8); }
   else if (e.key === '0') { if (map().view === 'mind') resetZoom(); }
-  else if (e.key === 'Delete' || e.key === 'Backspace') { if (ui.selected) deleteNode(ui.selected); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') { if (ui.selected) deleteNode(ui.selected); else if (ui.multi.size) deleteNodes([...ui.multi]); }
 });
 
 /* ───────────────────────── boot ───────────────────────── */

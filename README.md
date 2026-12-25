@@ -31,6 +31,11 @@ one-click exports to **Word, Excel, PDF, PNG & Markdown**.
   - no kanban column → drag it into a column to assign a slot
   - drop a card back into the *Unassigned* tray to clear its slot
 
+### 🖱 Pan & select
+- **Right-drag** pans the canvas (one finger on touch); a plain right-click still opens the menu.
+- **Left-drag on the background** draws a box that selects nodes. Drag one of them to move them all
+  (connections are left alone), or press `Del` to delete them.
+
 ### 🌿 Rewire by dragging
 - **Pull apart** — drag a node away from its parent; the line reddens, then snaps. Release to detach.
 - **Pull close** — drag a loose node next to another node and it connects as a child. The connection
@@ -87,7 +92,7 @@ one-click exports to **Word, Excel, PDF, PNG & Markdown**.
 | `+` `−` `0` | Zoom in / out / reset |
 | `F` | Fit mindmap to screen |
 | `L` | Auto-arrange mindmap |
-| `Del` | Delete selected node |
+| `Del` | Delete selected node(s) |
 | `Ctrl+S` | Save to your workspace file (or Save as…) |
 | `Ctrl+O` | Open a workspace file |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |

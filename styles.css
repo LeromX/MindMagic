@@ -324,7 +324,7 @@ body {
 
 /* ── mindmap ── */
 #mindCanvas {
-  position: absolute; inset: 0; overflow: hidden; cursor: grab;
+  position: absolute; inset: 0; overflow: hidden; cursor: default;
   touch-action: none;
 }
 #mindCanvas.panning { cursor: grabbing; }
@@ -339,6 +339,12 @@ body {
 #world { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
 #mindSvg { position: absolute; top: 0; left: 0; width: 10px; height: 10px; overflow: visible; pointer-events: none; }
 #nodeLayer { position: absolute; top: 0; left: 0; }
+
+.marquee {
+  position: absolute; pointer-events: none; z-index: 60;
+  border: 1.5px solid var(--accent-1); border-radius: 4px;
+  background: color-mix(in srgb, var(--accent-1) 14%, transparent);
+}
 
 /* node card */
 .mm-node {
