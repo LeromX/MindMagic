@@ -33,8 +33,10 @@ one-click exports to **Word, Excel, PDF, PNG & Markdown**.
 
 ### 🌿 Rewire by dragging
 - **Pull apart** — drag a node away from its parent; the line reddens, then snaps. Release to detach.
-- **Pull close** — drag a loose node next to another node (or an attached node onto it) and release
-  to connect it as a child.
+- **Pull close** — drag a loose node next to another node and it connects as a child. The connection
+  sticks while you keep dragging it into place, until you pull the two apart again.
+- **Switch parent directly** — drag an attached node onto another node and release, or hold it there
+  for a moment to make it stick and keep dragging.
 - Sub-nodes travel along when a branch is detached or reconnected.
 - Hold **Shift** to move a node any distance without changing connections; **Esc** cancels the drag.
 

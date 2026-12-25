@@ -445,11 +445,15 @@ function miniMeta(n) {
 let ndrag = null; // active node drag, see wireNodeEl
 
 /* Pulling a node away from its parent snaps the branch line; pulling a node
-   close to another one connects it as a child. All distances are gaps between
-   node edges in world units. Nothing is committed until the pointer is released. */
+   close to another one connects it as a child. The new connection sticks for the
+   rest of the drag, so the node can be placed right away, until it is pulled apart
+   again. All distances are gaps between node edges in world units. Nothing is
+   committed until the pointer is released. */
 const SNAP_MIN = 340;     // a line never snaps while the gap is shorter than this…
 const SNAP_STRETCH = 200; // …or before it was stretched this much during the drag
 const JOIN_GAP = 36;      // a loose node connects to a node this close
+const JOIN_HOLD = 120;    // ms near a node before a loose node sticks, so sweeping past does not connect
+const SWITCH_HOLD = 300;  // ms a connected node must rest on another node to stick to that one instead
 
 function boxGap(a, b) {
   const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w), 0);
@@ -472,34 +476,64 @@ function startNodeDrag(n, el, e) {
     // neighbours that were already close must be left first, so nudging a node in a tight map is safe
     ignore: new Set(targets.filter((t) => boxGap(box, nodeBox(t)) <= JOIN_GAP).map((t) => t.id)),
     limit: Math.max(SNAP_MIN, gap0 + SNAP_STRETCH),
-    tension: 0, snapped: false, targetId: null,
+    tension: 0,
+    linkId: parent ? parent.id : null, // current connection, sticky during the drag
+    targetId: null,                    // node about to take over: connects on release or after a short hold
+    relinked: false, holdTimer: null,
   };
 }
 
 // the parent the dragged node would get if it were released now
-const dragParentId = (d) => d.targetId || (d.snapped ? null : d.parentId);
+const dragParentId = (d) => d.targetId || d.linkId;
 
-function updateDragConnection(d, keep) {
+function stickTo(d, id) {
+  const box = nodeBox(node(d.id));
+  // nodes we are on top of right now must be left before they can take over
+  for (const t of d.targets) if (t.id !== id && boxGap(box, nodeBox(t)) === 0) d.ignore.add(t.id);
+  d.linkId = id;
+  d.limit = SNAP_MIN;
+  d.relinked = true;
+}
+
+function setDragTarget(d, id) {
+  if (d.targetId === id) return;
+  clearTimeout(d.holdTimer);
+  d.targetId = id;
+  if (id) d.holdTimer = setTimeout(() => {
+    if (ndrag !== d) return;
+    stickTo(d, id);
+    d.targetId = null;
+    updateDragConnection(d, true);
+    renderLines();
+  }, d.linkId ? SWITCH_HOLD : JOIN_HOLD);
+}
+
+function updateDragConnection(d, keep) { // keep: leave the connection as it is (Shift)
   const n = node(d.id), box = nodeBox(n);
-  const parent = d.parentId ? node(d.parentId) : null;
-  d.snapped = false; d.targetId = null; d.tension = 0;
-  if (!keep) {
-    if (parent?.mind) {
-      const gap = boxGap(box, nodeBox(parent));
-      d.snapped = gap > d.limit;
-      d.tension = clamp((gap - d.limit * 0.6) / (d.limit * 0.4), 0, 1);
+  const gapTo = (id) => { const t = node(id); return t?.mind ? boxGap(box, nodeBox(t)) : 0; };
+  d.tension = 0;
+  if (keep) setDragTarget(d, null);
+  else {
+    if (d.linkId && gapTo(d.linkId) > d.limit) {
+      d.linkId = null;
+      // whatever happens to be nearby when the line snaps should not grab the node
+      for (const t of d.targets) if (boxGap(box, nodeBox(t)) <= JOIN_GAP) d.ignore.add(t.id);
     }
-    // a node that is still attached has to touch its new parent, a loose one only has to get close
-    const reach = parent && !d.snapped ? 0 : JOIN_GAP;
-    let best = Infinity;
+    // moving back towards the original parent mends the line, unless another one was made since
+    else if (!d.linkId && d.parentId && !d.relinked && gapTo(d.parentId) <= d.limit) d.linkId = d.parentId;
+
+    // a connected node has to touch another node to switch, a loose one only has to get close
+    const reach = d.linkId ? 0 : JOIN_GAP;
+    let best = Infinity, hit = null;
     for (const t of d.targets) {
       const tb = nodeBox(t), gap = boxGap(box, tb);
       if (gap > JOIN_GAP) d.ignore.delete(t.id);
-      if (gap > reach || d.ignore.has(t.id)) continue;
+      if (gap > reach || t.id === d.linkId || d.ignore.has(t.id)) continue;
       const centers = Math.hypot(box.x + box.w / 2 - tb.x - tb.w / 2, box.y + box.h / 2 - tb.y - tb.h / 2);
-      if (centers < best) { best = centers; d.targetId = t.id; }
+      if (centers < best) { best = centers; hit = t.id; }
     }
-    if (d.targetId === d.parentId) d.targetId = null;
+    setDragTarget(d, hit);
+    if (d.linkId) d.tension = clamp((gapTo(d.linkId) - d.limit * 0.6) / (d.limit * 0.4), 0, 1);
   }
   const changed = dragParentId(d) !== d.parentId;
   // a branch that changes parent travels as a whole
@@ -510,9 +544,10 @@ function updateDragConnection(d, keep) {
     if (bel) { bel.style.left = b.n.mind.x + 'px'; bel.style.top = b.n.mind.y + 'px'; }
   }
   document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
-  if (d.targetId) nodeEls[d.targetId]?.classList.add('drop-target');
-  d.el.classList.toggle('detaching', changed && !d.targetId);
-  if (d.targetId) d.el.dataset.hint = `🌿 Release to connect to “${node(d.targetId).title}”`;
+  const newParent = changed ? node(dragParentId(d)) : null;
+  if (newParent) nodeEls[newParent.id]?.classList.add('drop-target');
+  d.el.classList.toggle('detaching', changed && !newParent);
+  if (newParent) d.el.dataset.hint = `🌿 ${d.targetId && d.linkId ? 'Release or hold to connect' : 'Connected'} to “${newParent.title}”`;
   else if (changed) d.el.dataset.hint = '✂ Release to detach';
   else delete d.el.dataset.hint;
 }
@@ -520,15 +555,17 @@ function updateDragConnection(d, keep) {
 function draggedBranchPath() {
   const n = node(ndrag.id), p = node(dragParentId(ndrag));
   if (!p || !p.mind) return '';
-  if (ndrag.targetId) return branchPath(p, n, 'stroke="#06b6d4" stroke-opacity="0.95" stroke-width="3.2"');
-  const t = ndrag.tension; // the line reddens and thins out as it is stretched
-  const stroke = t ? `color-mix(in srgb, #ef4444 ${Math.round(t * 100)}%, ${n.color})` : n.color;
-  return branchPath(p, n, `style="stroke:${stroke}" stroke-opacity="${0.45 + t * 0.45}" stroke-width="${2.2 - t}"`);
+  const isNew = p.id !== ndrag.parentId;
+  const t = ndrag.targetId ? 0 : ndrag.tension; // the line reddens and thins out as it is stretched
+  const stroke = `color-mix(in srgb, #ef4444 ${Math.round(t * 100)}%, ${isNew ? '#06b6d4' : n.color})`;
+  const width = isNew ? 3.2 - 2 * t : 2.2 - t;
+  return branchPath(p, n, `style="stroke:${stroke}" stroke-opacity="${isNew ? 0.95 : 0.45 + t * 0.45}" stroke-width="${width}"`);
 }
 
 function endNodeDrag() {
   const d = ndrag;
   ndrag = null;
+  clearTimeout(d.holdTimer);
   d.el.classList.remove('dragging', 'detaching');
   delete d.el.dataset.hint;
   els.mindCanvas.classList.remove('node-dragging');
