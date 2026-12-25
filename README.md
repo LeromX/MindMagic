@@ -31,6 +31,13 @@ one-click exports to **Word, Excel, PDF, PNG & Markdown**.
   - no kanban column → drag it into a column to assign a slot
   - drop a card back into the *Unassigned* tray to clear its slot
 
+### 🌿 Rewire by dragging
+- **Pull apart** — drag a node away from its parent; the line reddens, then snaps. Release to detach.
+- **Pull close** — drag a loose node next to another node (or an attached node onto it) and release
+  to connect it as a child.
+- Sub-nodes travel along when a branch is detached or reconnected.
+- Hold **Shift** to move a node any distance without changing connections; **Esc** cancels the drag.
+
 ### 🔗 Quick connect
 - **Drag the 🔗 handle** from any node onto any other node — they get a dashed
   cross-link (link twice to unlink). Works between nodes that were never related.

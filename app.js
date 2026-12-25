@@ -375,21 +375,24 @@ function buildNodeEl(n) {
   return el;
 }
 
+function branchPath(p, n, stroke) {
+  const a = nodeBox(p), b = nodeBox(n);
+  const x1 = a.x + a.w, y1 = a.y + a.h / 2;
+  const x2 = b.x, y2 = b.y + b.h / 2;
+  const dx = Math.max(50, (x2 - x1) / 2);
+  return `<path d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" fill="none" ${stroke} stroke-linecap="round"/>`;
+}
+
 function renderLines() {
   const parts = [];
   for (const n of visibleNodes()) {
     if (!n.parentId || !n.mind) continue;
     const p = node(n.parentId);
     if (!p || !p.mind || !isVisible(p)) continue;
-    const pe = nodeEls[p.id], ne = nodeEls[n.id];
-    const pw = pe ? pe.offsetWidth : 200, ph = pe ? pe.offsetHeight : 70;
-    const nw = ne ? ne.offsetWidth : 200, nh = ne ? ne.offsetHeight : 70;
-    const x1 = p.mind.x + pw, y1 = p.mind.y + ph / 2;
-    const x2 = n.mind.x, y2 = n.mind.y + nh / 2;
-    const dx = Math.max(50, (x2 - x1) / 2);
-    parts.push(`<path d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"
-      fill="none" stroke="${n.color}" stroke-opacity="0.45" stroke-width="2.2" stroke-linecap="round"/>`);
+    if (ndrag?.moved && ndrag.id === n.id) continue; // drawn below, with live feedback
+    parts.push(branchPath(p, n, `stroke="${n.color}" stroke-opacity="0.45" stroke-width="2.2"`));
   }
+  if (ndrag?.moved) parts.push(draggedBranchPath());
   // cross-links (dashed)
   const seenPairs = new Set();
   for (const n of visibleNodes()) {
@@ -439,15 +442,118 @@ function miniMeta(n) {
 }
 
 /* ───────────────────────── mindmap interactions ───────────────────────── */
-let ndrag = null; // {id, el, sx, sy, ox, oy, moved}
+let ndrag = null; // active node drag, see wireNodeEl
+
+/* Pulling a node away from its parent snaps the branch line; pulling a node
+   close to another one connects it as a child. All distances are gaps between
+   node edges in world units. Nothing is committed until the pointer is released. */
+const SNAP_MIN = 340;     // a line never snaps while the gap is shorter than this…
+const SNAP_STRETCH = 200; // …or before it was stretched this much during the drag
+const JOIN_GAP = 36;      // a loose node connects to a node this close
+
+function boxGap(a, b) {
+  const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w), 0);
+  const dy = Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h), 0);
+  return Math.hypot(dx, dy);
+}
+
+function startNodeDrag(n, el, e) {
+  const branch = descendants(n.id);
+  const skip = new Set([n.id, ...branch.map((d) => d.id)]); // connecting to these would create a loop
+  const targets = visibleNodes().filter((t) => t.mind && !skip.has(t.id));
+  const parent = n.parentId ? node(n.parentId) : null;
+  const box = nodeBox(n);
+  const gap0 = parent?.mind ? boxGap(box, nodeBox(parent)) : 0;
+  ndrag = {
+    id: n.id, el, sx: e.clientX, sy: e.clientY, ox: n.mind.x, oy: n.mind.y, moved: false, s: map().camera.s,
+    parentId: parent ? parent.id : null,
+    branch: branch.filter((d) => d.mind).map((d) => ({ n: d, ox: d.mind.x, oy: d.mind.y })),
+    targets,
+    // neighbours that were already close must be left first, so nudging a node in a tight map is safe
+    ignore: new Set(targets.filter((t) => boxGap(box, nodeBox(t)) <= JOIN_GAP).map((t) => t.id)),
+    limit: Math.max(SNAP_MIN, gap0 + SNAP_STRETCH),
+    tension: 0, snapped: false, targetId: null,
+  };
+}
+
+// the parent the dragged node would get if it were released now
+const dragParentId = (d) => d.targetId || (d.snapped ? null : d.parentId);
+
+function updateDragConnection(d, keep) {
+  const n = node(d.id), box = nodeBox(n);
+  const parent = d.parentId ? node(d.parentId) : null;
+  d.snapped = false; d.targetId = null; d.tension = 0;
+  if (!keep) {
+    if (parent?.mind) {
+      const gap = boxGap(box, nodeBox(parent));
+      d.snapped = gap > d.limit;
+      d.tension = clamp((gap - d.limit * 0.6) / (d.limit * 0.4), 0, 1);
+    }
+    // a node that is still attached has to touch its new parent, a loose one only has to get close
+    const reach = parent && !d.snapped ? 0 : JOIN_GAP;
+    let best = Infinity;
+    for (const t of d.targets) {
+      const tb = nodeBox(t), gap = boxGap(box, tb);
+      if (gap > JOIN_GAP) d.ignore.delete(t.id);
+      if (gap > reach || d.ignore.has(t.id)) continue;
+      const centers = Math.hypot(box.x + box.w / 2 - tb.x - tb.w / 2, box.y + box.h / 2 - tb.y - tb.h / 2);
+      if (centers < best) { best = centers; d.targetId = t.id; }
+    }
+    if (d.targetId === d.parentId) d.targetId = null;
+  }
+  const changed = dragParentId(d) !== d.parentId;
+  // a branch that changes parent travels as a whole
+  for (const b of d.branch) {
+    b.n.mind.x = b.ox + (changed ? n.mind.x - d.ox : 0);
+    b.n.mind.y = b.oy + (changed ? n.mind.y - d.oy : 0);
+    const bel = nodeEls[b.n.id];
+    if (bel) { bel.style.left = b.n.mind.x + 'px'; bel.style.top = b.n.mind.y + 'px'; }
+  }
+  document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  if (d.targetId) nodeEls[d.targetId]?.classList.add('drop-target');
+  d.el.classList.toggle('detaching', changed && !d.targetId);
+  if (d.targetId) d.el.dataset.hint = `🌿 Release to connect to “${node(d.targetId).title}”`;
+  else if (changed) d.el.dataset.hint = '✂ Release to detach';
+  else delete d.el.dataset.hint;
+}
+
+function draggedBranchPath() {
+  const n = node(ndrag.id), p = node(dragParentId(ndrag));
+  if (!p || !p.mind) return '';
+  if (ndrag.targetId) return branchPath(p, n, 'stroke="#06b6d4" stroke-opacity="0.95" stroke-width="3.2"');
+  const t = ndrag.tension; // the line reddens and thins out as it is stretched
+  const stroke = t ? `color-mix(in srgb, #ef4444 ${Math.round(t * 100)}%, ${n.color})` : n.color;
+  return branchPath(p, n, `style="stroke:${stroke}" stroke-opacity="${0.45 + t * 0.45}" stroke-width="${2.2 - t}"`);
+}
+
+function endNodeDrag() {
+  const d = ndrag;
+  ndrag = null;
+  d.el.classList.remove('dragging', 'detaching');
+  delete d.el.dataset.hint;
+  els.mindCanvas.classList.remove('node-dragging');
+  document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  return d;
+}
+
+function cancelNodeDrag() {
+  const d = endNodeDrag();
+  const n = node(d.id);
+  if (n?.mind) { n.mind.x = d.ox; n.mind.y = d.oy; }
+  for (const b of d.branch) { b.n.mind.x = b.ox; b.n.mind.y = b.oy; }
+  render();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && ndrag?.moved) { e.stopPropagation(); cancelNodeDrag(); }
+}, true);
 
 function wireNodeEl(el, n) {
   el.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) { e.stopPropagation(); return; }
     if (e.button !== 0) return;
     e.stopPropagation();
-    const s = map().camera.s;
-    ndrag = { id: n.id, el, sx: e.clientX, sy: e.clientY, ox: n.mind.x, oy: n.mind.y, moved: false, s };
+    startNodeDrag(n, el, e);
     el.setPointerCapture(e.pointerId);
   });
   el.addEventListener('pointermove', (e) => {
@@ -461,19 +567,24 @@ function wireNodeEl(el, n) {
     nn.mind.y = ndrag.oy + dy;
     el.style.left = nn.mind.x + 'px';
     el.style.top = nn.mind.y + 'px';
+    updateDragConnection(ndrag, e.shiftKey);
     renderLines();
   });
   const up = () => {
     if (!ndrag || ndrag.el !== el) return;
-    el.classList.remove('dragging');
-    els.mindCanvas.classList.remove('node-dragging');
-    const moved = ndrag.moved;
-    ndrag = null;
-    if (moved) { saveSoon(); }
-    else { ui.selected = ui.selected === n.id ? null : n.id; render(); }
+    const d = endNodeDrag();
+    if (!d.moved) { ui.selected = ui.selected === n.id ? null : n.id; render(); return; }
+    const newParentId = dragParentId(d);
+    if (newParentId === d.parentId) { renderLines(); saveSoon(); return; }
+    const p = newParentId ? node(newParentId) : null;
+    const old = d.parentId ? node(d.parentId) : null;
+    n.parentId = newParentId;
+    if (p) p.collapsed = false;
+    save(); render();
+    toast(p ? `🌿 Connected “${n.title}” under “${p.title}”` : `✂ Detached “${n.title}” from “${old.title}”`);
   };
   el.addEventListener('pointerup', up);
-  el.addEventListener('pointercancel', up);
+  el.addEventListener('pointercancel', () => { if (ndrag && ndrag.el === el) cancelNodeDrag(); });
 
   el.addEventListener('dblclick', (e) => { e.stopPropagation(); openNodeModal(n.id); });
   el.addEventListener('contextmenu', (e) => {
