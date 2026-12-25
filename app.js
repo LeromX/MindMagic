@@ -391,15 +391,16 @@ function branchPath(p, n, stroke) {
 }
 
 function renderLines() {
+  const dragged = ndrag?.moved ? ndrag.tops : [];
   const parts = [];
   for (const n of visibleNodes()) {
     if (!n.parentId || !n.mind) continue;
     const p = node(n.parentId);
     if (!p || !p.mind || !isVisible(p)) continue;
-    if (ndrag?.moved && ndrag.id === n.id) continue; // drawn below, with live feedback
+    if (dragged.some((t) => t.n === n)) continue; // drawn below, with live feedback
     parts.push(branchPath(p, n, `stroke="${n.color}" stroke-opacity="0.45" stroke-width="2.2"`));
   }
-  if (ndrag?.moved) parts.push(draggedBranchPath());
+  dragged.forEach((t) => parts.push(draggedBranchPath(t)));
   // cross-links (dashed)
   const seenPairs = new Set();
   for (const n of visibleNodes()) {
@@ -451,16 +452,18 @@ function miniMeta(n) {
 /* ───────────────────────── mindmap interactions ───────────────────────── */
 let ndrag = null; // active node drag, see wireNodeEl
 
-/* Pulling a node away from its parent snaps the branch line; pulling a node
-   close to another one connects it as a child. The new connection sticks for the
-   rest of the drag, so the node can be placed right away, until it is pulled apart
-   again. All distances are gaps between node edges in world units. Nothing is
-   committed until the pointer is released. */
+/* Pulling nodes away from their parent snaps the branch line. Stopping (or releasing)
+   close to another node connects them to it; nothing connects while they are moving.
+   A new connection then sticks for the rest of the drag, so the nodes can be placed
+   right away, until they are pulled apart again. Works the same for one node and for a
+   selected group. All distances are gaps between node edges in world units, and nothing
+   is committed until the pointer is released. */
 const SNAP_MIN = 340;     // a line never snaps while the gap is shorter than this…
 const SNAP_STRETCH = 200; // …or before it was stretched this much during the drag
-const JOIN_GAP = 36;      // a loose node connects to a node this close
-const JOIN_HOLD = 120;    // ms near a node before a loose node sticks, so sweeping past does not connect
-const SWITCH_HOLD = 300;  // ms a connected node must rest on another node to stick to that one instead
+const JOIN_GAP = 36;      // loose nodes connect to a node this close
+const JOIN_HOLD = 150;    // ms the pointer must rest before loose nodes connect
+const SWITCH_HOLD = 300;  // ms it must rest before connected nodes switch to a node they touch
+const REST_SLOP = 3;      // px the pointer may tremble and still count as resting
 
 function boxGap(a, b) {
   const dx = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w), 0);
@@ -469,126 +472,191 @@ function boxGap(a, b) {
 }
 
 function startNodeDrag(n, el, e) {
-  const branch = descendants(n.id);
-  const skip = new Set([n.id, ...branch.map((d) => d.id)]); // connecting to these would create a loop
-  const targets = visibleNodes().filter((t) => t.mind && !skip.has(t.id));
-  const parent = n.parentId ? node(n.parentId) : null;
-  const box = nodeBox(n);
-  const gap0 = parent?.mind ? boxGap(box, nodeBox(parent)) : 0;
+  const ids = new Set(ui.multi.has(n.id) ? ui.multi : [n.id]);
+  const start = (x) => ({ n: x, ox: x.mind.x, oy: x.mind.y });
+  const moving = [...ids].map(node).filter((x) => x?.mind).map(start);
+  const underMoving = (x) => { // has an ancestor that is being dragged
+    for (let p = node(x.parentId); p; p = node(p.parentId)) if (ids.has(p.id)) return true;
+    return false;
+  };
+  // only the topmost dragged nodes change parent; connections inside the group are kept
+  const tops = moving.filter((m) => !underMoving(m.n)).map(({ n: t }) => {
+    const parent = t.parentId ? node(t.parentId) : null;
+    const gap0 = parent?.mind ? boxGap(nodeBox(t), nodeBox(parent)) : 0;
+    return {
+      n: t, parentId: parent ? parent.id : null,
+      linkId: parent ? parent.id : null, // current connection, sticky during the drag
+      limit: Math.max(SNAP_MIN, gap0 + SNAP_STRETCH),
+      tension: 0,
+      branch: descendants(t.id).filter((d) => d.mind && !ids.has(d.id)).map(start),
+    };
+  });
+  // connecting to a dragged node or anything below it would create a loop
+  const targets = visibleNodes().filter((t) => t.mind && !ids.has(t.id) && !underMoving(t));
   ndrag = {
     id: n.id, el, sx: e.clientX, sy: e.clientY, ox: n.mind.x, oy: n.mind.y, moved: false, s: map().camera.s,
-    parentId: parent ? parent.id : null,
-    branch: branch.filter((d) => d.mind).map((d) => ({ n: d, ox: d.mind.x, oy: d.mind.y })),
-    targets,
-    // neighbours that were already close must be left first, so nudging a node in a tight map is safe
-    ignore: new Set(targets.filter((t) => boxGap(box, nodeBox(t)) <= JOIN_GAP).map((t) => t.id)),
-    limit: Math.max(SNAP_MIN, gap0 + SNAP_STRETCH),
-    tension: 0,
-    linkId: parent ? parent.id : null, // current connection, sticky during the drag
-    targetId: null,                    // node about to take over: connects on release or after a short hold
-    relinked: false, holdTimer: null,
-    // dragging one of several selected nodes moves them all and leaves connections alone
-    group: ui.multi.has(n.id)
-      ? [...ui.multi].map(node).filter((g) => g?.mind && g.id !== n.id).map((g) => ({ n: g, ox: g.mind.x, oy: g.mind.y }))
-      : null,
+    moving, tops, targets,
+    // neighbours that were already close do not count until the drag has left them or gone some
+    // distance, so nudging nodes in a tight map is safe
+    ignore: new Set(targets.filter((t) => moving.some((m) => boxGap(nodeBox(m.n), nodeBox(t)) <= JOIN_GAP)).map((t) => t.id)),
+    targetId: null,  // node that will be connected to when the pointer rests or is released
+    relinked: false, // a new connection was made during this drag
+    rest: null, restTimer: null,
   };
 }
 
-// the parent the dragged node would get if it were released now
-const dragParentId = (d) => d.targetId || d.linkId;
+const gapToNode = (n, id) => { const t = node(id); return t?.mind ? boxGap(nodeBox(n), nodeBox(t)) : 0; };
 
-function stickTo(d, id) {
-  const box = nodeBox(node(d.id));
-  // nodes we are on top of right now must be left before they can take over
-  for (const t of d.targets) if (t.id !== id && boxGap(box, nodeBox(t)) === 0) d.ignore.add(t.id);
-  d.linkId = id;
-  d.limit = SNAP_MIN;
+function moveNodeDrag(d, e) {
+  const dx = (e.clientX - d.sx) / d.s, dy = (e.clientY - d.sy) / d.s;
+  for (const m of d.moving) { m.n.mind.x = m.ox + dx; m.n.mind.y = m.oy + dy; placeNodeEl(m.n); }
+
+  d.targetId = null;
+  if (!e.shiftKey) { // Shift: leave connections as they are
+    updateDragLinks(d);
+    d.targetId = findDragTarget(d, toWorld(e.clientX, e.clientY), Math.hypot(dx, dy));
+  }
+  if (!d.rest || Math.hypot(e.clientX - d.rest.x, e.clientY - d.rest.y) > REST_SLOP) {
+    d.rest = { x: e.clientX, y: e.clientY };
+    clearTimeout(d.restTimer);
+    d.restTimer = setTimeout(() => {
+      if (ndrag !== d || !d.targetId) return;
+      connectDragTarget(d);
+      showDragState(d);
+    }, d.tops.some((t) => !t.linkId) ? JOIN_HOLD : SWITCH_HOLD);
+  }
+  showDragState(d);
+}
+
+function placeNodeEl(n) {
+  const el = nodeEls[n.id];
+  if (el) { el.style.left = n.mind.x + 'px'; el.style.top = n.mind.y + 'px'; }
+}
+
+// snap lines that are stretched too far, mend them when the nodes move back
+function updateDragLinks(d) {
+  const tooFar = (t, id) => gapToNode(t.n, id) > t.limit;
+  // siblings come loose together
+  const broken = new Set(d.tops.filter((t) => t.linkId && tooFar(t, t.linkId)).map((t) => t.linkId));
+  for (const t of d.tops) {
+    if (broken.has(t.linkId)) t.linkId = null;
+    else if (!t.linkId && t.parentId && !d.relinked
+      && !d.tops.some((o) => o.parentId === t.parentId && tooFar(o, o.parentId))) t.linkId = t.parentId;
+    t.tension = t.linkId ? clamp((gapToNode(t.n, t.linkId) - t.limit * 0.6) / (t.limit * 0.4), 0, 1) : 0;
+  }
+}
+
+// of the nodes within reach, the one nearest the pointer
+function findDragTarget(d, pointer, travelled) {
+  const loose = d.tops.some((t) => !t.linkId);
+  const grabbed = nodeBox(node(d.id));
+  const boxes = d.moving.map((m) => nodeBox(m.n));
+  const at = { ...pointer, w: 0, h: 0 };
+  const nearness = (t) => {
+    const b = nodeBox(t);
+    return [boxGap(at, b), Math.hypot(at.x - b.x - b.w / 2, at.y - b.y - b.h / 2)];
+  };
+  const nearer = (a, b) => a[0] - b[0] || a[1] - b[1];
+  if (travelled > JOIN_GAP * 2) d.ignore.clear();
+  let best = null;
+  for (const t of d.targets) {
+    const gap = Math.min(...boxes.map((b) => boxGap(b, nodeBox(t))));
+    if (gap > JOIN_GAP) d.ignore.delete(t.id);
+    if (d.ignore.has(t.id)) continue;
+    // loose nodes only have to get close, connected ones must be dragged onto their new parent
+    if (loose ? gap > JOIN_GAP : boxGap(grabbed, nodeBox(t)) > 0) continue;
+    const near = nearness(t);
+    if (!best || nearer(near, best.near) < 0) best = { id: t.id, near };
+  }
+  if (!best || d.tops.every((t) => t.linkId === best.id)) return null;
+  // on top of both the current parent and another node: the nearest one keeps them
+  const link = d.tops[0].linkId;
+  if (link && d.tops.every((t) => t.linkId === link) && node(link)?.mind
+    && boxGap(grabbed, nodeBox(node(link))) === 0 && nearer(nearness(node(link)), best.near) <= 0) return null;
+  return best.id;
+}
+
+function connectDragTarget(d) {
+  const id = d.targetId;
+  const onto = gapToNode(node(d.id), id) === 0;
+  for (const t of d.tops) {
+    if (t.linkId && !onto) continue; // still attached elsewhere and not dragged onto the target
+    t.linkId = id;
+    t.limit = Math.max(SNAP_MIN, gapToNode(t.n, id) + SNAP_STRETCH);
+    t.tension = 0;
+  }
   d.relinked = true;
+  d.targetId = null;
 }
 
-function setDragTarget(d, id) {
-  if (d.targetId === id) return;
-  clearTimeout(d.holdTimer);
-  d.targetId = id;
-  if (id) d.holdTimer = setTimeout(() => {
-    if (ndrag !== d) return;
-    stickTo(d, id);
-    d.targetId = null;
-    updateDragConnection(d, true);
-    renderLines();
-  }, d.linkId ? SWITCH_HOLD : JOIN_HOLD);
+// a branch that changes parent travels as a whole
+function carryBranches(d) {
+  const grabbed = node(d.id);
+  for (const t of d.tops) {
+    const changed = t.linkId !== t.parentId;
+    for (const b of t.branch) {
+      b.n.mind.x = b.ox + (changed ? grabbed.mind.x - d.ox : 0);
+      b.n.mind.y = b.oy + (changed ? grabbed.mind.y - d.oy : 0);
+      placeNodeEl(b.n);
+    }
+  }
 }
 
-function updateDragConnection(d, keep) { // keep: leave the connection as it is (Shift)
-  const n = node(d.id), box = nodeBox(n);
-  const gapTo = (id) => { const t = node(id); return t?.mind ? boxGap(box, nodeBox(t)) : 0; };
-  d.tension = 0;
-  if (keep) setDragTarget(d, null);
-  else {
-    if (d.linkId && gapTo(d.linkId) > d.limit) {
-      d.linkId = null;
-      // whatever happens to be nearby when the line snaps should not grab the node
-      for (const t of d.targets) if (boxGap(box, nodeBox(t)) <= JOIN_GAP) d.ignore.add(t.id);
-    }
-    // moving back towards the original parent mends the line, unless another one was made since
-    else if (!d.linkId && d.parentId && !d.relinked && gapTo(d.parentId) <= d.limit) d.linkId = d.parentId;
-
-    // a connected node has to touch another node to switch, a loose one only has to get close
-    const reach = d.linkId ? 0 : JOIN_GAP;
-    let best = Infinity, hit = null;
-    for (const t of d.targets) {
-      const tb = nodeBox(t), gap = boxGap(box, tb);
-      if (gap > JOIN_GAP) d.ignore.delete(t.id);
-      if (gap > reach || t.id === d.linkId || d.ignore.has(t.id)) continue;
-      const centers = Math.hypot(box.x + box.w / 2 - tb.x - tb.w / 2, box.y + box.h / 2 - tb.y - tb.h / 2);
-      if (centers < best) { best = centers; hit = t.id; }
-    }
-    setDragTarget(d, hit);
-    if (d.linkId) d.tension = clamp((gapTo(d.linkId) - d.limit * 0.6) / (d.limit * 0.4), 0, 1);
-  }
-  const changed = dragParentId(d) !== d.parentId;
-  // a branch that changes parent travels as a whole
-  for (const b of d.branch) {
-    b.n.mind.x = b.ox + (changed ? n.mind.x - d.ox : 0);
-    b.n.mind.y = b.oy + (changed ? n.mind.y - d.oy : 0);
-    const bel = nodeEls[b.n.id];
-    if (bel) { bel.style.left = b.n.mind.x + 'px'; bel.style.top = b.n.mind.y + 'px'; }
-  }
+function showDragState(d) {
+  carryBranches(d);
   document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
-  const newParent = changed ? node(dragParentId(d)) : null;
-  if (newParent) nodeEls[newParent.id]?.classList.add('drop-target');
-  d.el.classList.toggle('detaching', changed && !newParent);
-  if (newParent) d.el.dataset.hint = `🌿 ${d.targetId && d.linkId ? 'Release or hold to connect' : 'Connected'} to “${newParent.title}”`;
-  else if (changed) d.el.dataset.hint = '✂ Release to detach';
+  const changed = d.tops.filter((t) => t.linkId !== t.parentId);
+  for (const t of d.tops) nodeEls[t.n.id]?.classList.toggle('detaching', !t.linkId && !!t.parentId);
+  const linked = changed.find((t) => t.linkId);
+  const showId = d.targetId || linked?.linkId;
+  if (showId) nodeEls[showId]?.classList.add('drop-target');
+  if (d.targetId) d.el.dataset.hint = `Stop here to connect to “${node(d.targetId).title}”`;
+  else if (linked) d.el.dataset.hint = `🌿 Connected to “${node(linked.linkId).title}”`;
+  else if (changed.length) d.el.dataset.hint = '✂ Release to detach';
   else delete d.el.dataset.hint;
+  renderLines();
 }
 
-function draggedBranchPath() {
-  const n = node(ndrag.id), p = node(dragParentId(ndrag));
+function draggedBranchPath(t) {
+  const p = node(t.linkId);
   if (!p || !p.mind) return '';
-  const isNew = p.id !== ndrag.parentId;
-  const t = ndrag.targetId ? 0 : ndrag.tension; // the line reddens and thins out as it is stretched
-  const stroke = `color-mix(in srgb, #ef4444 ${Math.round(t * 100)}%, ${isNew ? '#06b6d4' : n.color})`;
-  const width = isNew ? 3.2 - 2 * t : 2.2 - t;
-  return branchPath(p, n, `style="stroke:${stroke}" stroke-opacity="${isNew ? 0.95 : 0.45 + t * 0.45}" stroke-width="${width}"`);
+  const isNew = p.id !== t.parentId;
+  // the line reddens and thins out as it is stretched
+  const stroke = `color-mix(in srgb, #ef4444 ${Math.round(t.tension * 100)}%, ${isNew ? '#06b6d4' : t.n.color})`;
+  const width = isNew ? 3.2 - 2 * t.tension : 2.2 - t.tension;
+  return branchPath(p, t.n, `style="stroke:${stroke}" stroke-opacity="${isNew ? 0.95 : 0.45 + t.tension * 0.45}" stroke-width="${width}"`);
 }
 
 function endNodeDrag() {
   const d = ndrag;
   ndrag = null;
-  clearTimeout(d.holdTimer);
-  d.el.classList.remove('dragging', 'detaching');
+  clearTimeout(d.restTimer);
+  d.el.classList.remove('dragging');
   delete d.el.dataset.hint;
   els.mindCanvas.classList.remove('node-dragging');
-  document.querySelectorAll('.mm-node.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  document.querySelectorAll('.mm-node.drop-target, .mm-node.detaching').forEach((x) => x.classList.remove('drop-target', 'detaching'));
   return d;
+}
+
+function dropNodeDrag() {
+  const d = endNodeDrag();
+  if (d.targetId) { connectDragTarget(d); carryBranches(d); }
+  const changed = d.tops.filter((t) => t.linkId !== t.parentId);
+  if (!changed.length) { renderLines(); saveSoon(); return; }
+  for (const t of changed) {
+    t.n.parentId = t.linkId;
+    if (t.linkId) node(t.linkId).collapsed = false;
+  }
+  save(); render();
+  const what = (ts) => ts.length === 1 ? `“${ts[0].n.title}”` : `${ts.length} nodes`;
+  const joined = changed.filter((t) => t.linkId);
+  if (joined.length) toast(`🌿 Connected ${what(joined)} under “${node(joined[0].linkId).title}”`);
+  else toast(`✂ Detached ${what(changed)}` + (changed.length === 1 ? ` from “${node(changed[0].parentId).title}”` : ''));
 }
 
 function cancelNodeDrag() {
   const d = endNodeDrag();
-  const n = node(d.id);
-  if (n?.mind) { n.mind.x = d.ox; n.mind.y = d.oy; }
-  for (const b of [...d.branch, ...(d.group || [])]) { b.n.mind.x = b.ox; b.n.mind.y = b.oy; }
+  for (const m of [...d.moving, ...d.tops.flatMap((t) => t.branch)]) { m.n.mind.x = m.ox; m.n.mind.y = m.oy; }
   render();
 }
 
@@ -610,32 +678,14 @@ function wireNodeEl(el, n) {
     const dy = (e.clientY - ndrag.sy) / ndrag.s;
     if (!ndrag.moved && Math.hypot(dx, dy) < 3.5) return;
     if (!ndrag.moved) { ndrag.moved = true; el.classList.add('dragging'); els.mindCanvas.classList.add('node-dragging'); }
-    const nn = node(ndrag.id);
-    nn.mind.x = ndrag.ox + dx;
-    nn.mind.y = ndrag.oy + dy;
-    el.style.left = nn.mind.x + 'px';
-    el.style.top = nn.mind.y + 'px';
-    if (ndrag.group) {
-      for (const g of ndrag.group) {
-        g.n.mind.x = g.ox + dx; g.n.mind.y = g.oy + dy;
-        const gel = nodeEls[g.n.id];
-        if (gel) { gel.style.left = g.n.mind.x + 'px'; gel.style.top = g.n.mind.y + 'px'; }
-      }
-    } else updateDragConnection(ndrag, e.shiftKey);
-    renderLines();
+    moveNodeDrag(ndrag, e);
   });
   const up = () => {
     if (!ndrag || ndrag.el !== el) return;
-    const d = endNodeDrag();
-    if (!d.moved) { ui.selected = ui.selected === n.id ? null : n.id; render(); return; }
-    const newParentId = dragParentId(d);
-    if (newParentId === d.parentId) { renderLines(); saveSoon(); return; }
-    const p = newParentId ? node(newParentId) : null;
-    const old = d.parentId ? node(d.parentId) : null;
-    n.parentId = newParentId;
-    if (p) p.collapsed = false;
-    save(); render();
-    toast(p ? `🌿 Connected “${n.title}” under “${p.title}”` : `✂ Detached “${n.title}” from “${old.title}”`);
+    if (ndrag.moved) { dropNodeDrag(); return; }
+    endNodeDrag();
+    ui.selected = ui.selected === n.id ? null : n.id;
+    render();
   };
   el.addEventListener('pointerup', up);
   el.addEventListener('pointercancel', () => { if (ndrag && ndrag.el === el) cancelNodeDrag(); });

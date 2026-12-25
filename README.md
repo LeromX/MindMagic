@@ -33,15 +33,17 @@ one-click exports to **Word, Excel, PDF, PNG & Markdown**.
 
 ### 🖱 Pan & select
 - **Right-drag** pans the canvas (one finger on touch); a plain right-click still opens the menu.
-- **Left-drag on the background** draws a box that selects nodes. Drag one of them to move them all
-  (connections are left alone), or press `Del` to delete them.
+- **Left-drag on the background** draws a box that selects nodes. Drag one of them to move them all,
+  or press `Del` to delete them.
 
 ### 🌿 Rewire by dragging
 - **Pull apart** — drag a node away from its parent; the line reddens, then snaps. Release to detach.
-- **Pull close** — drag a loose node next to another node and it connects as a child. The connection
-  sticks while you keep dragging it into place, until you pull the two apart again.
-- **Switch parent directly** — drag an attached node onto another node and release, or hold it there
-  for a moment to make it stick and keep dragging.
+- **Pull close** — stop (or release) next to another node to connect as its child. If several are in
+  reach, the one nearest the pointer wins. Nothing connects while you are moving.
+- **Place it** — once connected, keep dragging to put it where you want it; the connection holds until
+  you pull the two apart again.
+- **Switch parent directly** — drag an attached node onto another node and stop or release there.
+- **Groups** — selected nodes detach and connect together; connections inside the group are kept.
 - Sub-nodes travel along when a branch is detached or reconnected.
 - Hold **Shift** to move a node any distance without changing connections; **Esc** cancels the drag.
 
